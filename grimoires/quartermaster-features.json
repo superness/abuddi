@@ -1,0 +1,41 @@
+{
+  "id": "quartermaster-features",
+  "title": "Quartermaster's Ledger \u2014 Features Inventory",
+  "description": "",
+  "created_at": "2026-06-16T19:58:31.306509+00:00",
+  "updated_at": "2026-06-16T19:58:34.307278+00:00",
+  "chapters": [
+    {
+      "id": "session-summary-streaming",
+      "title": "Session Summary (Streaming)",
+      "content": "Status: COMPLETE \u2713\n\nWhat: Replaces raw session-id labels in the startup picker with one-line summaries.\n\nLayers:\n1. Heuristic \u2014 first user message truncated (always available instantly)\n2. Eager LLM title \u2014 flash-generated after first exchange (persisted)\n3. Lazy streaming backfill \u2014 old sessions get titles live via SSE\n\nFiles:\n- session_title.py (backend): clean_title, heuristic_summary, generate_title\n- engine.py: _generate_and_store_title, stream_session_summaries, list_sessions updates\n- server.py: GET /sessions/summaries/stream SSE endpoint\n- main.js: llm:streamSummaries IPC bridge\n- preload.js: streamSummaries + onSummary context bridge\n- renderer/app.js: showSessionPicker with shimmer + live upgrade\n- renderer/style.css: picker-shimmer animation\n\nTests: 14 passing in test_session_title.py",
+      "updated_at": "2026-06-16T19:58:31.306509+00:00"
+    },
+    {
+      "id": "grimoire-system",
+      "title": "Grimoire System",
+      "content": "Status: COMPLETE \u2713\n\nWhat: Persistent knowledge books with chapters. AI creates/reads/endows grimoires; endowed ones are injected into system prompts.\n\nFiles: grimoire.py, tools.py, engine.py, server.py, main.js, preload.js, index.html, app.js, style.css\nTests: 13 passing",
+      "updated_at": "2026-06-16T19:58:31.306509+00:00"
+    },
+    {
+      "id": "brain-worms",
+      "title": "Brain Worms",
+      "content": "Status: COMPLETE \u2713\n\nWhat: Async background tasks that dig through session memory for reminders and repeating patterns.\n\n3 worm types: reminder, pattern, meta\nFiles: brain_worms.py, server.py, tools.py, main.js, preload.js, index.html, app.js, style.css",
+      "updated_at": "2026-06-16T19:58:31.306509+00:00"
+    },
+    {
+      "id": "3-tier-working-memory",
+      "title": "3-Tier Working Memory",
+      "content": "Status: COMPLETE \u2713\n\nWhat: Session/Agent/Meta memory tiers with full CRUD, search, stats, exploration features.\nFiles: memory.py, server.py, tools.py, engine.py, main.js, preload.js, index.html, app.js, style.css",
+      "updated_at": "2026-06-16T19:58:31.306509+00:00"
+    },
+    {
+      "id": "pipeline-deal-management",
+      "title": "Pipeline (Deal Management)",
+      "content": "Status: COMPLETE \u2713\n\nWhat: Full deal pipeline with 8 stages (lead\u2192demo_live\u2192approved\u2192contacted\u2192replied\u2192customer\u2192paying). All P1-P8 features complete: dedup, webhooks, rate limits, reply ingestion, revalidation, CAS safety, demo cost control, send-window scheduling.\nFiles: store.py, channels.py, digest.py, scheduler.py, app.py, dashboard/index.html\nTests: 307/307 passing",
+      "updated_at": "2026-06-16T19:58:31.306509+00:00"
+    }
+  ],
+  "tags": [],
+  "endowed": true
+}

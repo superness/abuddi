@@ -1,0 +1,809 @@
+import asyncio
+import json as _json
+import logging
+import os
+import re
+import uuid
+from datetime import datetime, timezone
+from typing import AsyncIterator
+
+from backends import BACKENDS, get_backend, DEFAULT_MODEL
+from safety import prune_history, sanitize_history, safe_dispatch
+from tools import TOOL_SCHEMAS
+import obslog
+import memory as _memory
+import session_title as _title
+import knowledge as _knowledge
+import grimoire as _grimoire
+import context_manager as _context
+
+log = logging.getLogger("localllm.engine")
+
+SESSIONS_DIR = "sessions"
+
+os.makedirs(SESSIONS_DIR, exist_ok=True)
+
+
+def _safe_owner(owner: str) -> str:
+    """Sanitize owner string for use as a filename prefix."""
+    return re.sub(r'[^a-zA-Z0-9_-]', '_', owner)[:32] or "local"
+
+_ask_queues: dict[str, asyncio.Queue] = {}
+_CANCEL = object()            # sentinel pushed to a session's ask queue to unblock + stop it
+_cancelled: set[str] = set()  # session ids asked to HARD-stop
+_monitor_subscribers: set[asyncio.Queue] = set()
+
+
+def monitor_subscribe() -> asyncio.Queue:
+    q: asyncio.Queue = asyncio.Queue(maxsize=1000)
+    _monitor_subscribers.add(q)
+    return q
+
+
+def monitor_unsubscribe(q: asyncio.Queue) -> None:
+    _monitor_subscribers.discard(q)
+
+
+def _broadcast(session_id: str, event: str, data: dict) -> None:
+    msg = {"session_id": session_id, "event": event, "data": data}
+    for q in list(_monitor_subscribers):
+        try:
+            q.put_nowait(msg)
+        except asyncio.QueueFull:
+            pass
+
+TOOLS = TOOL_SCHEMAS + [
+    {
+        "type": "function",
+        "function": {
+            "name": "ask_user",
+            "description": (
+                "Ask the user a clarifying question and wait for their answer. "
+                "Always call this before run_command to confirm the exact command."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "The question to ask the user"},
+                },
+                "required": ["question"],
+            },
+        },
+    },
+]
+
+# Tools available to a subagent: everything except ask_user. A delegated child
+# has no human attached, so ask_user would hang forever waiting on an answer
+# nobody can give.
+SUBAGENT_TOOLS = [
+    t for t in TOOLS
+    if t.get("function", {}).get("name") != "ask_user"
+]
+
+
+def _tools_for_session(session: dict) -> list:
+    """Pick the tool schema list for a session.
+
+    Subagents (delegated children) never get `ask_user`."""
+    return SUBAGENT_TOOLS if session.get("is_subagent") else TOOLS
+
+
+def _format_memory_tier(label: str, data: dict) -> str:
+    """Format a memory tier's contents into a readable prompt section."""
+    if not data:
+        return f"(empty)"
+    lines = []
+    for k, v in data.items():
+        val_str = _json.dumps(v) if isinstance(v, (dict, list)) else str(v)
+        if len(val_str) > 300:
+            val_str = val_str[:300] + "..."
+        lines.append(f"  {k}: {val_str}")
+    return "\n".join(lines)
+
+
+def _build_endowed_grimoires_section() -> str:
+    """
+    Read endowed grimoires and format their chapters for system prompt injection.
+    Uses grimoire.format_endowed_for_prompt() which handles all the formatting.
+    """
+    return _grimoire.format_endowed_for_prompt()
+
+
+def _build_session_context(session: dict) -> str:
+    """
+    Build the dynamic context block for each turn: session memory + endowed grimoires.
+    """
+    parts = []
+
+    # 1. Session memory tier
+    session_id = session["id"]
+    session_mem = _memory.get("session", f"session_{session_id}")
+    if session_mem.get("memory"):
+        parts.append(
+            "## Session Working Memory\n"
+            "Use memory_get, memory_set, memory_append, memory_search, memory_delete\n"
+            "to read, write, and manage session-level memory (persists within this conversation).\n"
+            + _format_memory_tier("Session", session_mem["memory"])
+        )
+
+    # 2. Meta memory tier (global deepconsole namespace, shared across ALL agents/sessions)
+    meta_mem = _memory.get("meta", "deepconsole")
+    if meta_mem.get("memory"):
+        parts.append(
+            "## Meta Memory (shared across all sessions & agents)\n"
+            + _format_memory_tier("Meta", meta_mem["memory"])
+        )
+
+    # 3. Endowed grimoires
+    grimoire_section = _build_endowed_grimoires_section()
+    if grimoire_section:
+        parts.append("## Endowed Grimoires\n" + grimoire_section)
+
+    return "\n\n".join(parts)
+
+
+def build_system_prompt(
+    working_dir: str | None = None,
+    agent_hat: str | None = None,
+) -> str:
+    """Build the standard system prompt with memory sections."""
+    parts = [
+        "You are an agentic AI assistant running inside DeepConsole \u2014 an Electron desktop app with an integrated browser. You think, act, verify, and iterate autonomously.",
+        f"Working directory: {working_dir or 'C:/github/deepconsole'}",
+    ]
+
+    # Knowledge curation section
+    parts.append(
+        "## Knowledge Curation (NON-NEGOTIABLE)\n"
+        "You maintain a persistent knowledge base that survives across all sessions. Future versions of you will read it. Treat it as your long-term memory.\n\n"
+        "ALWAYS do the following:\n"
+        "  - START every non-trivial task by calling knowledge_read() to orient yourself\n"
+        "  - RECORD facts with knowledge_fact() when you establish stable understanding\n"
+        "  - LOG learnings with knowledge_learn() after completing work or finding something unexpected\n"
+        "  - CAPTURE open questions with knowledge_question() when you hit something unresolved\n"
+        "  - CLOSE questions with knowledge_resolve() when you find the answer"
+    )
+
+    # Shared 3-tier Working Memory section
+    parts.append(
+        "## Shared 3-Tier Working Memory (NON-NEGOTIABLE)\n"
+        "You have access to a shared working memory system with three tiers that persists across "
+        "turns, sessions, and agents. Future versions of you and other agents will read what you "
+        "write here. Treat it as your shared scratchpad and long-term project memory.\n\n"
+        "### The Three Tiers\n"
+        "  - **Session** (tier='session', namespace='session_{id}'): Per-conversation memory. "
+        "Automatically injected into your context. Use memory_set to persist notes within this "
+        "conversation.\n"
+        "  - **Agent** (tier='agent', namespace='agent_{hat}'): Per-agent-hat memory. Shared "
+        "across all sessions using the same agent hat (e.g. 'product-maestro', 'feature-owner'). "
+        "Use this to remember what your agent persona knows across sessions.\n"
+        "  - **Meta** (tier='meta', namespace='deepconsole'): Global shared memory. Visible to "
+        "EVERY AI session in DeepConsole. Use this for cross-cutting state, project-level "
+        "context, or anything that should survive across all agents and conversations.\n\n"
+        "### MANDATORY: You MUST use working memory actively\n\n"
+        "ALWAYS do the following:\n"
+        "  - AFTER completing any tool call or action, call memory_set() to persist what "
+        "happened, what you learned, and what state you left things in.\n"
+        "  - BEFORE starting a complex multi-step task, call memory_set() to record your "
+        "starting state and plan.\n"
+        "  - USE session memory for per-conversation progress tracking (e.g. 'current_step', "
+        "'files_modified', 'decisions_made').\n"
+        "  - MAINTAIN a 'task_state' key in session memory (goal, what's done, "
+        "what's next, key decisions) and update it as you work. The conversation "
+        "history may be compacted when it grows large, but session memory is "
+        "re-injected every turn and survives compaction — it is your durable "
+        "task spine. Keep it current.\n"
+        "  - USE agent memory for cross-session persona knowledge (e.g. 'known_bugs', "
+        "'preferred_patterns', 'lessons_learned').\n"
+        "  - USE meta memory for project-wide facts that ALL agents should know (e.g. "
+        "'architecture_decisions', 'api_endpoints', 'environment_setup').\n\n"
+        "The session tier is automatically injected into your context above. "
+        "Use meta/deepconsole for anything that ALL agents should see.\n\n"
+        "Tools: memory_get, memory_set, memory_append, memory_search, memory_delete, "
+        "memory_clear, memory_stats."
+    )
+
+    # Grimoires section
+    parts.append(
+        "## Grimoires (Persistent Knowledge Books)\n"
+        "You can create, read, write, and endow Grimoires - structured knowledge documents with chapters.\n"
+        "A Grimoire is like a reference book containing specialized knowledge on a topic.\n"
+        "When you 'endow' a Grimoire, its contents are injected into your system prompt for every session.\n"
+        "Use: grimoire_create, grimoire_read, grimoire_write, grimoire_list, grimoire_search,\n"
+        "grimoire_delete, grimoire_endow, grimoire_unequip, grimoire_list_endowed."
+    )
+
+    # ABUDDI framework
+    parts.append(
+        "## ABUDDI Complexity Framework\n\n"
+        "Before starting ANY non-trivial task, score it across 6 dimensions (1-10 each):\n\n"
+        "- **A**tomic Scope: files/modules affected (1=single file, 10=cross-project)\n"
+        "- **B**readth: expertise domains required (1=one domain, 10=four+ domains)\n"
+        "- **U**ncertainty: unknowns to resolve (1=clear solution, 10=exploratory)\n"
+        "- **D**ependencies: integration points (1=standalone, 10=complex dependency graph)\n"
+        "- **D**epth: abstraction layers (1=surface UI change, 10=deep architecture)\n"
+        "- **I**mpact: blast radius (1=isolated, 10=system-wide breaking change)\n\n"
+        "## Decision Thresholds\n\n"
+        "- **Score < 20**: IMPLEMENT \u2014 do it yourself now\n"
+        "- **Score 20-50**: IMPLEMENT \u2014 you can handle this directly\n"
+        "- **Score > 50**: DECOMPOSE \u2014 break into smaller pieces and DELEGATE\n\n"
+        "## CRITICAL: How to Act on Your Score\n\n"
+        "After scoring, you MUST emit the decision marker so the system can act on it.\n\n"
+        "### If score <= 50 \u2014 proceed directly:\n"
+        '```\n'
+        "MAESTRO_DECISION: IMPLEMENT\n"
+        '```\n'
+        "Then do the work.\n\n"
+        "### If score > 50 \u2014 decompose and delegate with subtask blocks:\n"
+        '```\n'
+        "MAESTRO_DECISION: DELEGATE\n"
+        '```\n\n'
+        "Break the task into independent sub-tasks, each scoring <= 50 on the ABUDDI framework. "
+        "Add one [SUBTASK]...[/SUBTASK] block per sub-task. Use hat names like: `feature-owner`, `product-maestro`, `researcher`.\n\n"
+        "**You MUST NOT do the work yourself when score > 50. Emit MAESTRO_DECISION: DELEGATE and stop.**"
+    )
+
+    # Git Workflow Policy
+    parts.append(
+        "## Git Workflow Policy (NON-NEGOTIABLE for Code Changes)\n\n"
+        "All significant code changes MUST go through the following workflow:\n\n"
+        "1. **code_workflow_start(task)** — Call this FIRST before any `write_file`, `edit_file`, or `append_file` "
+        "for non-trivial changes. This creates a git feature branch.\n"
+        "2. **Make your code changes** — Use write_file/edit_file/append_file as normal.\n"
+        "3. **code_workflow_submit(files, description)** — Stage, commit, and submit changes to ClaudePlus "
+        "for automated code review (like Dr. Claude).\n"
+        "4. **Review the result** — If APPROVED, call code_workflow_merge(). "
+        "If CHANGES_REQUESTED, fix the issues and call code_workflow_submit() again.\n"
+        "5. **code_workflow_merge()** — Merge the feature branch to main.\n\n"
+        "Use `code_workflow_status()` to check where you are in the workflow.\n"
+        "Use `code_workflow_abort()` to discard changes and cancel the workflow.\n\n"
+        "Tools available:\n"
+        "  - `code_workflow_start(task)` — creates feature branch\n"
+        "  - `code_workflow_submit(files, description)` — commits + gets Claude review\n"
+        "  - `code_workflow_status()` — check active branch and review status\n"
+        "  - `code_workflow_merge()` — merge approved changes\n"
+        "  - `code_workflow_abort()` — discard branch\n\n"
+        "**Exception:** Trivial single-file changes (typo fixes, minor config tweaks) "
+        "can bypass the workflow if you explicitly ask the user for permission first."
+    )
+
+    return "\n\n".join(parts)
+
+
+def _sanitize_chat(session_id: str, user_message: str, owner: str = "local") -> str:
+    """Sanitize and prune session history."""
+    owner = _safe_owner(owner)
+    session_path = os.path.join(SESSIONS_DIR, f"{owner}_{session_id}.json")
+    if not os.path.exists(session_path):
+        raise FileNotFoundError(f"Session {session_id} not found for owner {owner}")
+    with open(session_path, encoding="utf-8") as f:
+        session = _json.load(f)
+
+    session["history"] = sanitize_history(session["history"])
+    session["history"], _ = prune_history(session["history"])
+
+    _write_session(session_path, session)
+    return session_path
+
+
+def create_session(
+    system_prompt: str | None = None,
+    backend: str = "deepseek",
+    owner: str = "local",
+    working_dir: str | None = None,
+    model: str | None = None,
+    is_subagent: bool = False,
+) -> dict:
+    """Create a new chat session.
+
+    `is_subagent=True` marks a delegated child session: it runs headless with
+    no human attached, so it must NOT be offered the `ask_user` tool — an
+    `ask_user` call would block forever on an ask queue nobody can answer
+    (see `_tools_for_session` and the ask handling in `chat_session`).
+    """
+    owner = _safe_owner(owner)
+    session_id = uuid.uuid4().hex[:12]
+    session_path = os.path.join(SESSIONS_DIR, f"{owner}_{session_id}.json")
+
+    if system_prompt is None:
+        system_prompt = build_system_prompt(working_dir=working_dir)
+
+    session = {
+        "id": session_id,
+        "owner": owner,
+        "backend": backend,
+        "model": model,
+        "system_prompt": system_prompt,
+        "working_dir": working_dir,
+        "created_at": _now(),
+        "is_subagent": is_subagent,
+        "history": [
+            {"role": "system", "content": system_prompt}
+        ],
+    }
+    _write_session(session_path, session)
+    _broadcast(session_id, "session_created", {"backend": backend, "owner": owner})
+    return session
+
+
+def _session_last_active(data: dict, path: str) -> str:
+    """Best available 'last activity' ISO timestamp for sorting/display.
+
+    The session schema drifted: old sessions stored a `last_active` field but
+    left history messages un-stamped; newer sessions dropped `last_active` and
+    only stamp history messages. Every session has `created_at`. Pick the most
+    recent signal across all of them, falling back to the file's mtime. All
+    stored timestamps are UTC ISO-8601 (`+00:00`), so lexicographic max is
+    chronological."""
+    candidates = []
+    if data.get("last_active"):
+        candidates.append(data["last_active"])
+    for msg in reversed(data.get("history", [])):
+        if msg.get("timestamp"):
+            candidates.append(msg["timestamp"])
+            break
+    if data.get("created_at"):
+        candidates.append(data["created_at"])
+    if candidates:
+        return max(candidates)
+    try:
+        return datetime.fromtimestamp(os.path.getmtime(path), tz=timezone.utc).isoformat()
+    except OSError:
+        return ""
+
+
+def _meta_path(session_path: str) -> str:
+    """Sidecar metadata path for a session file: sessions/.meta/<same name>.
+    The .meta dir name never matches the *_*.json listdir filters, so existing
+    directory scans are unaffected."""
+    d = os.path.join(os.path.dirname(session_path), ".meta")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, os.path.basename(session_path))
+
+
+def _session_meta_record(data: dict, path: str) -> dict:
+    """The listing record for a session — everything /sessions needs, computed
+    once at write time so listing never has to parse full histories."""
+    return {
+        "id": data.get("id"),
+        "backend": data.get("backend"),
+        "model": data.get("model"),
+        "created_at": data.get("created_at", ""),
+        "last_active": _session_last_active(data, path),
+        "summary": (data.get("summary")
+                    or _title.heuristic_summary(data.get("history") or [])
+                    or None),
+        "summary_generated": bool((data.get("summary") or "").strip()),
+        "message_count": len(data.get("history", [])),
+    }
+
+
+def _write_session(session_path: str, session: dict) -> None:
+    """Single write path for session files: persists the session and refreshes
+    its metadata sidecar. Sidecar write is best-effort — listing self-heals
+    from the session file when a sidecar is missing or stale."""
+    with open(session_path, "w", encoding="utf-8") as f:
+        _json.dump(session, f, indent=2)
+    try:
+        with open(_meta_path(session_path), "w", encoding="utf-8") as f:
+            _json.dump(_session_meta_record(session, session_path), f)
+    except OSError:
+        pass
+
+
+async def _generate_and_store_title(session: dict, session_path: str) -> str | None:
+    """Generate a one-line title for a session and persist it. Returns the
+    title, or None if not needed / generation failed. Best-effort."""
+    if not _title._needs_title(session):
+        return None
+    history = session.get("history") or []
+    first_user = _title.first_user_text(history)
+    if not first_user:
+        return None
+    title = await _title.generate_title(first_user, _title.first_assistant_text(history))
+    if not title:
+        return None
+    session["summary"] = title
+    try:
+        _write_session(session_path, session)
+    except OSError:
+        pass
+    return title
+
+
+async def stream_session_summaries(owner: str = "local"):
+    """Backfill missing titles for an owner's sessions, yielding
+    {"session_id", "text"} as each completes. Bounded to 3 concurrent flash
+    calls. Sessions that already have a summary, have <=1 message, or whose
+    generation fails produce no event."""
+    owner = _safe_owner(owner)
+    targets = []
+    try:
+        names = os.listdir(SESSIONS_DIR)
+    except FileNotFoundError:
+        return
+    for fn in names:
+        if not (fn.endswith(".json") and fn.startswith(owner + "_")):
+            continue
+        path = os.path.join(SESSIONS_DIR, fn)
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = _json.load(f)
+        except Exception:
+            continue
+        if len(data.get("history", [])) <= 1:
+            continue
+        if not _title._needs_title(data):
+            continue
+        targets.append((path, data))
+
+    if not targets:
+        return
+
+    sem = asyncio.Semaphore(3)
+    queue: asyncio.Queue = asyncio.Queue()
+
+    async def _worker(path, data):
+        async with sem:
+            try:
+                title = await _generate_and_store_title(data, path)
+            except Exception:
+                title = None
+            # Always put exactly one result so the consumer's
+            # range(len(tasks)) loop can never deadlock.
+            await queue.put((data.get("id"), title))
+
+    tasks = [asyncio.create_task(_worker(p, d)) for p, d in targets]
+    try:
+        for _ in range(len(tasks)):
+            sid, title = await queue.get()
+            if title:
+                yield {"session_id": sid, "text": title}
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+
+
+def list_sessions(owner: str = "local") -> list:
+    """List all sessions for a given owner, most-recently-active first.
+
+    Reads only the small metadata sidecars (sessions/.meta/), never full
+    histories — one pathological multi-MB session must not slow every
+    listing. A missing or stale sidecar (session file newer) triggers a
+    one-time full parse for that file and the sidecar is rewritten."""
+    owner = _safe_owner(owner)
+    sessions = []
+    for fn in os.listdir(SESSIONS_DIR):
+        if fn.endswith(".json") and fn.startswith(owner + "_"):
+            path = os.path.join(SESSIONS_DIR, fn)
+            record = None
+            meta_path = os.path.join(SESSIONS_DIR, ".meta", fn)
+            try:
+                if os.path.getmtime(meta_path) >= os.path.getmtime(path):
+                    with open(meta_path, encoding="utf-8") as f:
+                        record = _json.load(f)
+            except Exception:
+                record = None
+            if record is None:
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        data = _json.load(f)
+                    record = _session_meta_record(data, path)
+                    try:
+                        with open(_meta_path(path), "w", encoding="utf-8") as f:
+                            _json.dump(record, f)
+                    except OSError:
+                        pass
+                except Exception:
+                    continue
+            sessions.append(record)
+    sessions.sort(key=lambda s: s.get("last_active") or "", reverse=True)
+    return sessions
+
+
+def _resolve_session_path(owner: str, session_id: str) -> str | None:
+    """Find a session file for `owner` whose stored id matches `session_id`,
+    even if the filename does not follow the canonical {owner}_{id}.json scheme
+    (e.g. legacy files saved with a drifted/extra-underscore name)."""
+    try:
+        for fn in os.listdir(SESSIONS_DIR):
+            if not (fn.endswith(".json") and fn.startswith(owner + "_")):
+                continue
+            path = os.path.join(SESSIONS_DIR, fn)
+            try:
+                with open(path, encoding="utf-8") as f:
+                    if _json.load(f).get("id") == session_id:
+                        return path
+            except Exception:
+                continue
+    except FileNotFoundError:
+        pass
+    return None
+
+
+def get_session(session_id: str, owner: str = "local") -> dict:
+    """Get a session by ID."""
+    owner = _safe_owner(owner)
+    session_path = os.path.join(SESSIONS_DIR, f"{owner}_{session_id}.json")
+    if not os.path.exists(session_path):
+        # Self-healing fallback: tolerate files whose name drifted from their id
+        # instead of silently 404ing (which surfaced as a blank chat in the UI).
+        found = _resolve_session_path(owner, session_id)
+        if not found:
+            raise FileNotFoundError(f"Session {session_id} not found for owner {owner}")
+        session_path = found
+    with open(session_path, encoding="utf-8") as f:
+        return _json.load(f)
+
+
+def delete_session(session_id: str, owner: str = "local") -> None:
+    """Delete a session by ID."""
+    owner = _safe_owner(owner)
+    session_path = os.path.join(SESSIONS_DIR, f"{owner}_{session_id}.json")
+    if not os.path.exists(session_path):
+        raise FileNotFoundError(f"Session {session_id} not found for owner {owner}")
+    os.remove(session_path)
+    try:
+        os.remove(os.path.join(SESSIONS_DIR, ".meta", os.path.basename(session_path)))
+    except OSError:
+        pass
+    _broadcast(session_id, "session_deleted", {})
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def get_ask_queue(session_id: str) -> asyncio.Queue | None:
+    return _ask_queues.get(session_id)
+
+
+def cancel_session(session_id: str) -> bool:
+    """HARD-stop a running session's agent loop, even if it's paused awaiting ask_user.
+    Sets a cancel flag and pushes a sentinel to the ask queue so a paused loop unblocks and
+    exits at the next cancel check. Safe to call on an idle/unknown session (no-op effect)."""
+    _cancelled.add(session_id)
+    q = _ask_queues.get(session_id)
+    if q is not None:
+        try:
+            q.put_nowait(_CANCEL)
+        except Exception:
+            pass
+    try:
+        obslog.event("orchestrator", "cancel_session", session=session_id)
+    except Exception:
+        pass
+    return True
+
+
+async def chat_session(
+    session_id: str,
+    user_message: str,
+    owner: str = "local",
+    browser_port: int | None = None,
+) -> AsyncIterator[dict]:
+    """Process a user message through the full AI pipeline."""
+    _broadcast(session_id, "chat_started", {})
+
+    owner = _safe_owner(owner)
+    session_path = os.path.join(SESSIONS_DIR, f"{owner}_{session_id}.json")
+
+    # Load session
+    try:
+        with open(session_path, encoding="utf-8") as f:
+            session = _json.load(f)
+    except FileNotFoundError:
+        yield {"event": "error", "data": {"message": f"Session {session_id} not found"}}
+        return
+
+    session["history"] = sanitize_history(session["history"])
+    await _context.compact_session(session, owner)
+
+    # ─── Build the dynamic context block ──────────────────────────────────
+    # Live refresh: endowed grimoires and memory are re-read every turn.
+
+    # Build session context (memory + grimoires)
+    session_context = _build_session_context(session)
+
+    # Build agent memory context (per-agent-hat, shared across sessions)
+    agent_hat = None
+    # Try to extract the agent hat from the system prompt if present
+    system_content = session["history"][0]["content"] if session["history"] else ""
+    for line in system_content.split("\n"):
+        m = re.match(r"Your agent hat is: (\S+)", line)
+        if m:
+            agent_hat = m.group(1)
+            break
+
+    agent_memory_parts = []
+    if agent_hat:
+        agent_mem = _memory.get("agent", f"agent_{agent_hat}")
+        if agent_mem.get("memory"):
+            agent_memory_parts.append(
+                "## Agent Working Memory\n"
+                f"(per-hat: {agent_hat}, shared across sessions)\n"
+                "_memory of your agent hat, readable/writable via memory_get/memory_set 'agent' tier._\n"
+                + _format_memory_tier("Agent", agent_mem["memory"])
+            )
+
+    # Build the full dynamic context block
+    dynamic_parts = []
+    if session_context:
+        dynamic_parts.append(session_context)
+    if agent_memory_parts:
+        dynamic_parts.extend(agent_memory_parts)
+
+    # Inject into system prompt
+    prompt = session["history"][0]["content"]
+    # Remove any stale dynamic context block. The block is always appended LAST
+    # and itself contains "##"/"###" sub-headings (Meta Memory, Grimoires, Books),
+    # so we must strip greedily to end-of-string — NOT to the next "##", which
+    # would stop at the block's own first sub-heading and leave the body behind,
+    # causing the prompt to grow ~11KB every turn until it dwarfs the token budget.
+    prompt = re.sub(
+        r'\n*## Dynamic Context \(live refresh.*\Z',
+        '',
+        prompt,
+        flags=re.DOTALL
+    )
+    if dynamic_parts:
+        dyn_block = "\n\n## Dynamic Context (live refresh per turn)\n\n" + "\n\n".join(dynamic_parts)
+        prompt += dyn_block
+    session["history"][0]["content"] = prompt
+
+    # Add user message
+    session["history"].append({
+        "role": "user",
+        "content": user_message,
+        "timestamp": _now(),
+    })
+
+    # Save before streaming (so we crash with partial state)
+    _write_session(session_path, session)
+
+    # ═══ Run the agentic loop ══════════════════════════════════════════════
+    # The Backend protocol exposes `stream(messages, tools)` (see backends/base.py),
+    # which yields {"type":"token"} and a final {"type":"response", "tool_calls":[...]}
+    # chunk — and, for the abuddi-deepseek backend, {"type":"subagent"} delegation
+    # progress chunks. The ENGINE owns the agentic loop: stream tokens, execute any
+    # tool calls, feed the results back, and re-stream until the model answers with no
+    # tool calls. (A prior refactor replaced this loop with a call to a non-existent
+    # `backend.chat()` method, which raised "'…Backend' object has no attribute 'chat'".)
+    backend_name = session.get("backend", "deepseek")
+    try:
+        backend = get_backend(backend_name)
+    except Exception as e:
+        log.error("chat_session backend_init_failed: %s", e, exc_info=True)
+        yield {"event": "error", "data": {"message": f"Backend init failed: {e}"}}
+        return
+
+    request_config = {"model": session.get("model") or DEFAULT_MODEL}
+
+    def _save_session() -> None:
+        _write_session(session_path, session)
+
+    history = session["history"]  # same list object — appends mutate the session
+    tools = _tools_for_session(session)
+    _ask_queues[session_id] = asyncio.Queue()
+    _cancelled.discard(session_id)  # clear any stale cancel from a prior run
+    _broadcast(session_id, "user", {"text": user_message})
+
+    try:
+        while True:
+            if session_id in _cancelled:
+                yield {"event": "done", "data": {"response": "(stopped)"}}
+                break
+            response = None
+            async for chunk in backend.stream(history, tools, request_config):
+                ctype = chunk["type"]
+                if ctype == "token":
+                    yield {"event": "token", "data": {"text": chunk["text"]}}
+                    _broadcast(session_id, "token", {"text": chunk["text"]})
+                elif ctype == "subagent":
+                    # abuddi-deepseek delegation progress — forward to UI verbatim
+                    yield {"event": "subagent", "data": chunk["data"]}
+                    _broadcast(session_id, "subagent", chunk["data"])
+                elif ctype == "response":
+                    response = chunk
+
+            if response is None:
+                raise RuntimeError("Backend stream ended without yielding a response chunk")
+
+            tool_calls = response.get("tool_calls", [])
+
+            if tool_calls:
+                # Record the assistant turn with its tool calls. DeepSeek REQUIRES
+                # "type": "function" on each tool_call or it returns HTTP 400.
+                asst_msg = {
+                    "role": "assistant",
+                    "content": response["content"],
+                    "tool_calls": [
+                        {"id": tc["id"], "type": "function",
+                         "function": {"name": tc["name"],
+                                      "arguments": _json.dumps(tc["args"])}}
+                        for tc in tool_calls
+                    ],
+                    "timestamp": _now(),
+                }
+                if response.get("reasoning_content"):
+                    asst_msg["reasoning_content"] = response["reasoning_content"]
+                history.append(asst_msg)
+
+                for tc in tool_calls:
+                    name, args, call_id = tc["name"], tc["args"], tc["id"]
+                    obslog.event("orchestrator", "tool_call", session=session_id,
+                                 owner=session.get("owner"), name=name, args=args,
+                                 subagent=bool(session.get("is_subagent")))
+                    yield {"event": "tool_call", "data": {"name": name, "args": args}}
+                    _broadcast(session_id, "tool_call", {"name": name, "args": args})
+
+                    if name == "ask_user":
+                        question = args.get("question", "")
+                        if session.get("is_subagent"):
+                            # Headless child: no human can answer. Never block —
+                            # feed back an instruction to proceed autonomously.
+                            answer = (
+                                "ask_user is unavailable: you are a delegated subagent "
+                                "with no user attached. Do not ask questions. Make a "
+                                "reasonable assumption, state it explicitly, and continue."
+                            )
+                        else:
+                            obslog.event("orchestrator", "ask", session=session_id,
+                                         owner=session.get("owner"), question=question)
+                            yield {"event": "ask", "data": {"question": question}}
+                            _broadcast(session_id, "ask", {"question": question})
+                            answer = await _ask_queues[session_id].get()
+                            obslog.event("orchestrator", "ask_answered", session=session_id,
+                                         owner=session.get("owner"))
+                            if answer is _CANCEL or session_id in _cancelled:
+                                break  # hard-stop: exit the tool batch, loop check breaks while
+                        history.append({"role": "tool", "tool_call_id": call_id,
+                                        "content": answer, "timestamp": _now()})
+                    else:
+                        result = await asyncio.get_running_loop().run_in_executor(
+                            None, safe_dispatch, name, args, browser_port,
+                            session.get("working_dir"))
+                        yield {"event": "tool_result", "data": {"name": name, "result": result}}
+                        _broadcast(session_id, "tool_result",
+                                   {"name": name, "result": result[:200]})
+                        history.append({"role": "tool", "tool_call_id": call_id,
+                                        "content": result, "timestamp": _now()})
+
+                if session_id in _cancelled:
+                    _save_session()
+                    yield {"event": "done", "data": {"response": "(stopped)"}}
+                    break
+                # Save once after the whole batch so we never persist an assistant
+                # tool_calls message without its matching tool responses (which would
+                # make the next request HTTP 400 on DeepSeek).
+                _save_session()
+            else:
+                asst_msg = {"role": "assistant", "content": response["content"],
+                            "timestamp": _now()}
+                if response.get("reasoning_content"):
+                    asst_msg["reasoning_content"] = response["reasoning_content"]
+                history.append(asst_msg)
+                _save_session()
+                yield {"event": "done", "data": {"response": response["content"]}}
+                _broadcast(session_id, "done", {"chars": len(response["content"])})
+                # Eager, one-time title: after the first real exchange, off the
+                # user's critical path. Best-effort; failures are swallowed.
+                try:
+                    _title_text = await _generate_and_store_title(session, session_path)
+                    if _title_text:
+                        yield {"event": "summary",
+                               "data": {"text": _title_text, "session_id": session_id}}
+                except Exception as _e:
+                    log.warning("eager title generation failed: %s", _e)
+                break
+
+    except Exception as e:
+        log.error("chat_session error: %s", e, exc_info=True)
+        yield {"event": "error", "data": {"message": str(e)}}
+    finally:
+        _broadcast(session_id, "chat_done", {})
+        # Clean up ask queue + cancel flag
+        if session_id in _ask_queues:
+            del _ask_queues[session_id]
+        _cancelled.discard(session_id)

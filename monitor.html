@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>LocalLLM Monitor</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    background: #000;
+    color: #00ff41;
+    font-family: 'Courier New', Courier, monospace;
+    font-size: 13px;
+    height: 100vh;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  #toolbar {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 6px 12px;
+    border-bottom: 1px solid #0a3a0a;
+    flex-shrink: 0;
+    background: #000;
+  }
+
+  #toolbar .title { color: #00ff41; font-weight: bold; letter-spacing: 2px; }
+  #status { font-size: 11px; }
+  #status.connected { color: #00ff41; }
+  #status.disconnected { color: #ff4444; }
+  #status.connecting { color: #888; }
+
+  #counters { margin-left: auto; display: flex; gap: 16px; font-size: 11px; color: #1a5c2a; }
+  #counters span { color: #00aa30; }
+
+  #log {
+    flex: 1;
+    overflow-y: auto;
+    padding: 6px 12px 6px 12px;
+    scroll-behavior: auto;
+  }
+
+  #log::-webkit-scrollbar { width: 6px; }
+  #log::-webkit-scrollbar-track { background: #000; }
+  #log::-webkit-scrollbar-thumb { background: #0a3a0a; border-radius: 3px; }
+
+  .line {
+    padding: 1px 0;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-all;
+    display: flex;
+    gap: 0;
+  }
+
+  .ts { color: #0a3a0a; flex-shrink: 0; }
+  .sep { color: #0a3a0a; flex-shrink: 0; }
+  .sid { font-weight: bold; flex-shrink: 0; }
+  .badge { flex-shrink: 0; }
+  .content { flex: 1; }
+
+  .badge-user     { color: #888; }
+  .badge-token    { color: #00ff41; }
+  .badge-tool     { color: #ffff00; }
+  .badge-result   { color: #00ffff; }
+  .badge-done     { color: #4488ff; }
+  .badge-error    { color: #ff4444; }
+  .badge-ask      { color: #ff88ff; }
+  .badge-session  { color: #444; }
+  .badge-warning  { color: #ff8800; }
+
+  .content-user     { color: #555; font-style: italic; }
+  .content-token    { color: #00ff41; }
+  .content-tool     { color: #ffff00; }
+  .content-result   { color: #00aaaa; }
+  .content-done     { color: #2255aa; }
+  .content-error    { color: #ff4444; }
+  .content-ask      { color: #cc66cc; }
+  .content-session  { color: #333; }
+
+  #paused {
+    position: fixed;
+    bottom: 10px;
+    right: 14px;
+    background: #111;
+    border: 1px solid #ffff00;
+    color: #ffff00;
+    font-size: 11px;
+    padding: 3px 8px;
+    display: none;
+    cursor: pointer;
+  }
+
+  .cursor {
+    display: inline-block;
+    width: 7px;
+    height: 13px;
+    background: #00ff41;
+    vertical-align: text-bottom;
+    animation: blink 1s step-end infinite;
+  }
+  @keyframes blink { 50% { opacity: 0; } }
+</style>
+</head>
+<body>
+
+<div id="toolbar">
+  <span class="title">LOCALLLM MONITOR</span>
+  <span id="status" class="connecting">● connecting…</span>
+  <div id="counters">
+    tokens <span id="cnt-tokens">0</span> &nbsp;
+    tools <span id="cnt-tools">0</span> &nbsp;
+    sessions <span id="cnt-sessions">0</span>
+  </div>
+</div>
+
+<div id="log"></div>
+<div id="paused" onclick="resumeScroll()">▲ PAUSED — click to resume</div>
+
+<script>
+const log = document.getElementById('log');
+const statusEl = document.getElementById('status');
+const pausedEl = document.getElementById('paused');
+const cntTokens = document.getElementById('cnt-tokens');
+const cntTools = document.getElementById('cnt-tools');
+const cntSessions = document.getElementById('cnt-sessions');
+
+let autoScroll = true;
+let tokenCount = 0;
+let toolCount = 0;
+let sessionCount = 0;
+
+// Per-session state
+const sessionColors = {};
+const activeTokenLines = {}; // session_id -> { div, contentSpan }
+let colorIdx = 0;
+
+const COLORS = [
+  '#00ff41', '#ff6b6b', '#ffd93d', '#6bcfff',
+  '#ff8bff', '#ff8c42', '#a8ff78', '#78ffd6',
+  '#ff9f43', '#48dbfb', '#ff9ff3', '#54a0ff',
+];
+
+function sessionColor(sid) {
+  if (!sessionColors[sid]) {
+    sessionColors[sid] = COLORS[colorIdx % COLORS.length];
+    colorIdx++;
+  }
+  return sessionColors[sid];
+}
+
+function ts() {
+  return new Date().toTimeString().slice(0, 8);
+}
+
+function finalizeTokenLine(sid) {
+  if (activeTokenLines[sid]) {
+    // Remove blinking cursor if present
+    const cursor = activeTokenLines[sid].contentSpan.querySelector('.cursor');
+    if (cursor) cursor.remove();
+    delete activeTokenLines[sid];
+  }
+}
+
+function appendLine(sid, badgeClass, badgeText, contentClass, content) {
+  finalizeTokenLine(sid);
+  const color = sid ? sessionColor(sid) : '#444';
+
+  const div = document.createElement('div');
+  div.className = 'line';
+
+  const tsSpan = document.createElement('span');
+  tsSpan.className = 'ts';
+  tsSpan.textContent = ts();
+  div.appendChild(tsSpan);
+
+  div.appendChild(Object.assign(document.createElement('span'), { className: 'sep', textContent: ' ' }));
+
+  if (sid) {
+    const sidSpan = document.createElement('span');
+    sidSpan.className = 'sid';
+    sidSpan.style.color = color;
+    sidSpan.textContent = `[${sid}]`;
+    div.appendChild(sidSpan);
+    div.appendChild(Object.assign(document.createElement('span'), { className: 'sep', textContent: ' ' }));
+  }
+
+  const badge = document.createElement('span');
+  badge.className = `badge ${badgeClass}`;
+  badge.textContent = badgeText;
+  div.appendChild(badge);
+
+  if (content) {
+    div.appendChild(Object.assign(document.createElement('span'), { className: 'sep', textContent: ' ' }));
+    const contentSpan = document.createElement('span');
+    contentSpan.className = `content ${contentClass}`;
+    contentSpan.textContent = content;
+    div.appendChild(contentSpan);
+  }
+
+  log.appendChild(div);
+  maybeScroll();
+  return div;
+}
+
+function handleToken(sid, text) {
+  const color = sessionColor(sid);
+
+  if (!activeTokenLines[sid]) {
+    const div = document.createElement('div');
+    div.className = 'line';
+
+    const tsSpan = document.createElement('span');
+    tsSpan.className = 'ts';
+    tsSpan.textContent = ts();
+    div.appendChild(tsSpan);
+    div.appendChild(Object.assign(document.createElement('span'), { className: 'sep', textContent: ' ' }));
+
+    const sidSpan = document.createElement('span');
+    sidSpan.className = 'sid';
+    sidSpan.style.color = color;
+    sidSpan.textContent = `[${sid}]`;
+    div.appendChild(sidSpan);
+    div.appendChild(Object.assign(document.createElement('span'), { className: 'sep', textContent: ' ' }));
+
+    const badge = document.createElement('span');
+    badge.className = 'badge badge-token';
+    badge.textContent = '[···]';
+    div.appendChild(badge);
+    div.appendChild(Object.assign(document.createElement('span'), { className: 'sep', textContent: ' ' }));
+
+    const contentSpan = document.createElement('span');
+    contentSpan.className = 'content content-token';
+    const cursor = document.createElement('span');
+    cursor.className = 'cursor';
+    contentSpan.appendChild(cursor);
+    div.appendChild(contentSpan);
+
+    log.appendChild(div);
+    activeTokenLines[sid] = { div, contentSpan, cursor };
+  }
+
+  const { contentSpan, cursor } = activeTokenLines[sid];
+  contentSpan.insertBefore(document.createTextNode(text), cursor);
+  maybeScroll();
+}
+
+function maybeScroll() {
+  if (autoScroll) {
+    log.scrollTop = log.scrollHeight;
+  }
+}
+
+function resumeScroll() {
+  autoScroll = true;
+  pausedEl.style.display = 'none';
+  log.scrollTop = log.scrollHeight;
+}
+
+log.addEventListener('scroll', () => {
+  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+  if (atBottom) {
+    autoScroll = true;
+    pausedEl.style.display = 'none';
+  } else {
+    autoScroll = false;
+    pausedEl.style.display = 'block';
+  }
+});
+
+function handleEvent(msg) {
+  const { session_id: sid, event, data } = msg;
+
+  if (event === 'token') {
+    tokenCount++;
+    cntTokens.textContent = tokenCount;
+    handleToken(sid, data.text);
+    return;
+  }
+
+  if (event === 'tool_call') {
+    toolCount++;
+    cntTools.textContent = toolCount;
+    const argsStr = JSON.stringify(data.args);
+    appendLine(sid, 'badge-tool', '[tool]', 'content-tool',
+      `${data.name}(${argsStr.length > 80 ? argsStr.slice(0, 80) + '…' : argsStr})`);
+    return;
+  }
+
+  if (event === 'tool_result') {
+    const resultStr = String(data.result).replace(/\n/g, '↵');
+    appendLine(sid, 'badge-result', '[result]', 'content-result',
+      `${data.name} → ${resultStr.length > 120 ? resultStr.slice(0, 120) + '…' : resultStr}`);
+    return;
+  }
+
+  if (event === 'done') {
+    appendLine(sid, 'badge-done', '[done]', 'content-done', `${data.chars} chars`);
+    return;
+  }
+
+  if (event === 'user') {
+    const text = data.text.replace(/\n/g, ' ');
+    appendLine(sid, 'badge-user', '[user]', 'content-user',
+      text.length > 120 ? text.slice(0, 120) + '…' : text);
+    return;
+  }
+
+  if (event === 'session_created') {
+    sessionCount++;
+    cntSessions.textContent = sessionCount;
+    appendLine(sid, 'badge-session', '[new]', 'content-session',
+      `${data.model} • ${data.backend}`);
+    return;
+  }
+
+  if (event === 'session_deleted') {
+    appendLine(sid, 'badge-session', '[del]', 'content-session', '');
+    return;
+  }
+
+  if (event === 'ask') {
+    appendLine(sid, 'badge-ask', '[ask]', 'content-ask', data.question);
+    return;
+  }
+
+  if (event === 'error') {
+    appendLine(sid, 'badge-error', '[err]', 'content-error', data.message || JSON.stringify(data));
+    return;
+  }
+
+  if (event === 'warning') {
+    appendLine(sid, 'badge-warning', '[warn]', 'content-warning', data.message || '');
+    return;
+  }
+}
+
+function connect() {
+  statusEl.textContent = '● connecting…';
+  statusEl.className = 'connecting';
+
+  const es = new EventSource('/monitor/stream');
+
+  es.onopen = () => {
+    statusEl.textContent = '● live';
+    statusEl.className = 'connected';
+    appendLine(null, 'badge-session', '[monitor]', 'content-session', 'connected to LocalLLM');
+  };
+
+  es.onmessage = (e) => {
+    try {
+      handleEvent(JSON.parse(e.data));
+    } catch (err) {
+      console.error('parse error', err, e.data);
+    }
+  };
+
+  es.onerror = () => {
+    statusEl.textContent = '● disconnected — reconnecting…';
+    statusEl.className = 'disconnected';
+    es.close();
+    setTimeout(connect, 3000);
+  };
+}
+
+connect();
+</script>
+</body>
+</html>

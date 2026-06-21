@@ -1,0 +1,18 @@
+.env
+__pycache__/
+*.pyc
+sessions/
+.pytest_cache/
+.env.prod
+
+# private working data — never commit (contains keys / session content / leads)
+memory_store/
+knowledge.json
+knowledge_meta.json
+
+# runtime / logs / large files (never commit)
+*.log
+logs/
+*.pkl
+NUL
+sessions_backup_*/

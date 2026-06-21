@@ -1,0 +1,41 @@
+{
+  "id": "pipeline-architecture-map",
+  "title": "Pipeline Architecture Map \u2014 The Bridge Deal Management System",
+  "description": "",
+  "created_at": "2026-06-16T20:47:08.610081+00:00",
+  "updated_at": "2026-06-16T20:47:10.782417+00:00",
+  "chapters": [
+    {
+      "id": "overview",
+      "title": "Overview",
+      "content": "The Pipeline (aka 'The Bridge') is a deal management and outreach automation system. It manages deals through an 8-stage lifecycle, sends email + social DM outreach, enforces CAN-SPAM compliance, handles replies, and controls demo infrastructure costs. Stack: Python (FastAPI) backend with a single-page HTML dashboard over SSE.",
+      "updated_at": "2026-06-16T20:47:08.609081+00:00"
+    },
+    {
+      "id": "stage-state-machine",
+      "title": "Stage State Machine",
+      "content": "8 guarded stages in sequence: lead \u2192 demo_live \u2192 approved \u2192 contacted \u2192 replied \u2192 customer \u2192 paying. Plus two terminal states: dead (failed) and churned (lost customer). All transitions are validated; illegal transitions are rejected with an error. Stored in store.py as a PipelineStore class with JSON file persistence.",
+      "updated_at": "2026-06-16T20:47:08.609081+00:00"
+    },
+    {
+      "id": "core-files",
+      "title": "Core Files",
+      "content": "store.py \u2014 Pure data layer: PipelineStore, deal CRUD, stage machine, domain key dedup, suppression list, atomic file writes with compare-and-set.\napp.py \u2014 FastAPI server: all HTTP endpoints, SSE broadcaster, deal enrichment, webhooks, approve flow with demo liveness check.\nchannels.py \u2014 Outreach dispatch: send() called by /approve. Two backends: email (via Resend API) and social DM (via Overmind task queue). Rate limited and time-window gated.\nscheduler.py \u2014 Background tasks: stale demo teardown, send-window scheduling, sweep orchestration. Runs on a loop with SCHEDULER_INTERVAL.\ndigest.py \u2014 Daily summary script: computes pipeline KPIs and emails them.",
+      "updated_at": "2026-06-16T20:47:08.609081+00:00"
+    },
+    {
+      "id": "http-endpoints",
+      "title": "HTTP Endpoints",
+      "content": "GET /deals \u2014 List deals with optional stage/stale filters, SSE streaming.\nPOST /deals \u2014 Create a new lead.\nPOST /deals/{id}/demo \u2014 Set demo URL + auto-fill expiry.\nPOST /deals/{id}/draft \u2014 Edit draft message.\nPOST /deals/{id}/contact \u2014 Set contact email.\nPOST /deals/{id}/approve \u2014 Approve & send: checks drafts exist, demo is live (HEAD request), email not suppressed, then dispatches via channels.send().\nPOST /deals/{id}/reply \u2014 Record a reply (advances contacted\u2192replied).\nPOST /deals/{id}/advance \u2014 Arbitrary stage advancement.\nPOST /webhooks/resend \u2014 Resend event webhooks (bounce/complaint/unsubscribe).\nPOST /webhooks/resend-reply \u2014 Resend inbound email ingestion.",
+      "updated_at": "2026-06-16T20:47:08.609081+00:00"
+    },
+    {
+      "id": "key-features-by-pipeline-stage",
+      "title": "Key Features by Pipeline Stage",
+      "content": "P1 \u2014 Lead dedup on normalized domain key.\nP2 \u2014 Email compliance webhooks (bounce/complaint/unsubscribe \u2192 suppression + dead).\nP3 \u2014 Social DM rate limits (daily cap + min interval, configurable kill switch).\nP4 \u2014 Reply ingestion + staleness flag (auto-flagged if no reply >7 days).\nP5 \u2014 Re-validate demo liveness at approve time (HEAD with 5s timeout).\nP6 \u2014 Compare-and-set write safety (two-layer: HTTP if_updated_at + file-level expected_updated_at).\nP7 \u2014 Demo cost control (auto-expire demos after 30d, stale sweep teardown).\nP8 \u2014 Send-window scheduling (Mon-Fri 9-17 local time; queued outside window).",
+      "updated_at": "2026-06-16T20:47:08.610081+00:00"
+    }
+  ],
+  "tags": [],
+  "endowed": true
+}
