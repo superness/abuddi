@@ -16,3 +16,9 @@ logs/
 *.pkl
 NUL
 sessions_backup_*/
+
+# internal product/memory data — keep out of public repo
+grimoires/
+memory_store/
+knowledge.json
+*.env
