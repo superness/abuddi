@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>abuddi — open-source agentic orchestrator on DeepSeek-V4</title>
+<meta name="description" content="abuddi: an open-source agentic orchestrator on DeepSeek-V4. #15 on SWE-bench Lite (43.0%), beating every Claude-3.5-Sonnet system at ~20× lower cost." />
+<style>
+  :root{
+    --bg:#0a0a12; --bg2:#11111f; --card:#16162a; --line:#26263f;
+    --txt:#e8e8f2; --mut:#9a9ab8; --accent:#7c5cff; --accent2:#00e0c6; --accent3:#ff5c8a;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    --sans:'Inter',system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html{scroll-behavior:smooth}
+  body{background:var(--bg);color:var(--txt);font-family:var(--sans);line-height:1.6;-webkit-font-smoothing:antialiased}
+  a{color:var(--accent2);text-decoration:none}
+  .wrap{max-width:1080px;margin:0 auto;padding:0 24px}
+  .btn{display:inline-block;padding:13px 24px;border-radius:12px;font-weight:600;font-size:15px;transition:.15s;border:1px solid transparent}
+  .btn-p{background:linear-gradient(120deg,var(--accent),var(--accent3));color:#fff;box-shadow:0 8px 30px rgba(124,92,255,.35)}
+  .btn-p:hover{transform:translateY(-2px);box-shadow:0 12px 40px rgba(124,92,255,.5)}
+  .btn-s{background:var(--card);color:var(--txt);border-color:var(--line)}
+  .btn-s:hover{border-color:var(--accent)}
+  /* hero */
+  header{position:relative;overflow:hidden;padding:90px 0 70px;text-align:center;
+    background:radial-gradient(1200px 500px at 50% -10%,rgba(124,92,255,.30),transparent 60%),
+               radial-gradient(900px 400px at 80% 0%,rgba(0,224,198,.16),transparent 55%)}
+  .tag{display:inline-block;font-family:var(--mono);font-size:13px;color:var(--accent2);
+    border:1px solid var(--line);background:var(--bg2);padding:6px 14px;border-radius:999px;margin-bottom:26px}
+  h1{font-size:clamp(46px,8vw,84px);font-weight:800;letter-spacing:-2px;line-height:1;
+    background:linear-gradient(120deg,#fff 20%,var(--accent2));-webkit-background-clip:text;background-clip:text;color:transparent}
+  .sub{font-size:clamp(17px,2.4vw,22px);color:var(--mut);max-width:640px;margin:22px auto 34px}
+  .sub b{color:var(--txt)}
+  .cta{display:flex;gap:14px;justify-content:center;flex-wrap:wrap}
+  /* stats */
+  .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin:60px 0}
+  .stat{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:24px 18px;text-align:center}
+  .stat .n{font-size:34px;font-weight:800;background:linear-gradient(120deg,var(--accent2),var(--accent));-webkit-background-clip:text;background-clip:text;color:transparent}
+  .stat .l{font-size:13px;color:var(--mut);margin-top:6px}
+  /* sections */
+  section{padding:54px 0;border-top:1px solid var(--line)}
+  h2{font-size:clamp(26px,4vw,36px);font-weight:800;letter-spacing:-1px;margin-bottom:10px}
+  .lead{color:var(--mut);max-width:680px;margin-bottom:30px}
+  /* code */
+  pre{background:#070710;border:1px solid var(--line);border-radius:14px;padding:20px;overflow-x:auto;
+    font-family:var(--mono);font-size:14px;line-height:1.7;color:#cdd0ff}
+  pre .c{color:#5b5b80}.pre .k{color:var(--accent2)}
+  .step{font-family:var(--mono);font-size:12px;color:var(--accent3);margin:0 0 8px;letter-spacing:1px}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:22px}
+  /* flow */
+  .flow{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:24px;font-family:var(--mono);font-size:14px;color:var(--txt);white-space:pre-wrap;line-height:1.9}
+  .flow .a{color:var(--accent2)}.flow .b{color:var(--accent3)}.flow .m{color:var(--mut)}
+  /* table */
+  table{width:100%;border-collapse:collapse;font-size:14px}
+  th,td{text-align:left;padding:12px 14px;border-bottom:1px solid var(--line)}
+  th{color:var(--mut);font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.5px}
+  td code{font-family:var(--mono);color:var(--accent2);background:var(--bg2);padding:2px 7px;border-radius:6px;font-size:13px}
+  /* honesty box */
+  .note{background:linear-gradient(180deg,rgba(0,224,198,.06),transparent);border:1px solid var(--line);border-left:3px solid var(--accent2);border-radius:12px;padding:22px 24px}
+  .note .row{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px dashed var(--line);font-size:14px}
+  .note .row:last-child{border:0}
+  .note .v{font-family:var(--mono);color:var(--accent2)}
+  footer{padding:50px 0;border-top:1px solid var(--line);color:var(--mut);font-size:14px;text-align:center}
+  @media(max-width:760px){.stats{grid-template-columns:repeat(2,1fr)}.grid2{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap">
+    <span class="tag">open source · agentic orchestrator · DeepSeek-V4</span>
+    <h1>abuddi</h1>
+    <p class="sub">An agentic orchestrator that <b>scores task complexity, then decomposes and dispatches parallel sub-agents</b> — on a model ~20× cheaper than the frontier.</p>
+    <div class="cta">
+      <a class="btn btn-p" href="#quickstart">Quickstart →</a>
+      <a class="btn btn-s" href="https://github.com/superness/abuddi">GitHub</a>
+      <a class="btn btn-s" href="https://github.com/SWE-bench/experiments/pull/451">SWE-bench submission</a>
+    </div>
+
+    <div class="stats">
+      <div class="stat"><div class="n">43.0%</div><div class="l">SWE-bench Lite (129/300)</div></div>
+      <div class="stat"><div class="n">#15</div><div class="l">of 84 systems · best DeepSeek</div></div>
+      <div class="stat"><div class="n">1st</div><div class="l">DeepSeek-V4 entry on the board</div></div>
+      <div class="stat"><div class="n">~20×</div><div class="l">cheaper than the systems it beats</div></div>
+    </div>
+  </div>
+</header>
+
+<div class="wrap">
+
+  <section id="what">
+    <h2>What it is</h2>
+    <p class="lead">abuddi wraps DeepSeek-V4 in an agentic loop built on three ideas. It runs real tools (<code style="font-family:var(--mono)">run_command</code>, <code style="font-family:var(--mono)">read_file</code>, <code style="font-family:var(--mono)">edit_file</code>) in a working directory you point it at.</p>
+    <div class="flow"><span class="a">issue</span> ──▶ <span class="a">/abuddi/score</span> ──┬─ simple  ──▶ direct solve  <span class="m">(deepseek-v4-flash)</span>
+                       └─ complex ─▶ <span class="b">/maestro/dispatch</span>
+                                       ├─ subtask → sub-agent <span class="m">(deepseek-v4-pro)</span>
+                                       ├─ subtask → sub-agent
+                                       └─ …  <span class="m">parallel, depth-bounded</span>
+       <span class="m">tiered memory + a knowledge base are injected into every prompt</span></div>
+  </section>
+
+  <section id="quickstart">
+    <h2>Quickstart</h2>
+    <p class="lead">Python 3.10+ and a DeepSeek API key. You're sending tasks in under a minute.</p>
+    <div class="grid2">
+      <div>
+        <p class="step">1 — INSTALL & RUN</p>
+        <pre><span class="c"># clone + install</span>
+git clone https://github.com/superness/abuddi.git
+cd abuddi && pip install -r requirements.txt
+
+<span class="c"># DeepSeek credentials</span>
+export DEEPSEEK_API_KEY=sk-...
+
+<span class="c"># serve on :8000</span>
+python server.py</pre>
+      </div>
+      <div>
+        <p class="step">2 — SEND A TASK</p>
+        <pre><span class="c"># create a session in a working dir</span>
+SID=$(curl -s -X POST localhost:8000/sessions \
+  -d '{"backend":"abuddi-deepseek",
+       "working_dir":"/path/to/repo"}' \
+  | jq -r .id)
+
+<span class="c"># stream the agent solving it (SSE)</span>
+curl -N -X POST localhost:8000/sessions/$SID/chat \
+  -d '{"message":"Fix the failing test
+       in utils/parser.py."}'</pre>
+      </div>
+    </div>
+  </section>
+
+  <section id="api">
+    <h2>API</h2>
+    <p class="lead">A small FastAPI surface. The chat endpoint streams Server-Sent Events: <code style="font-family:var(--mono)">token</code>, <code style="font-family:var(--mono)">tool_call</code>, <code style="font-family:var(--mono)">subagent</code>, <code style="font-family:var(--mono)">ask</code>, <code style="font-family:var(--mono)">done</code>.</p>
+    <table>
+      <tr><th>Endpoint</th><th>Purpose</th></tr>
+      <tr><td><code>POST /sessions</code></td><td>Create a session — <code>{backend, working_dir, model?}</code></td></tr>
+      <tr><td><code>POST /sessions/{id}/chat</code></td><td>Stream a turn (SSE) — <code>{message}</code></td></tr>
+      <tr><td><code>POST /sessions/{id}/respond</code></td><td>Answer a human-in-the-loop <code>ask</code> — <code>{answer}</code></td></tr>
+      <tr><td><code>POST /abuddi/score</code></td><td>Score a turn's complexity (triage)</td></tr>
+      <tr><td><code>POST /maestro/dispatch</code></td><td>Decompose + dispatch sub-agents</td></tr>
+      <tr><td><code>GET /agents</code></td><td>List registered sub-agent profiles</td></tr>
+      <tr><td><code>GET/POST /memory/*</code></td><td>Tiered working-memory store</td></tr>
+    </table>
+  </section>
+
+  <section id="results">
+    <h2>The result, honestly</h2>
+    <p class="lead">Graded by the official SWE-bench harness — pass@1, no test knowledge, no oracle file localization. And unlike most leaderboard entries, we publish every patch <em>and</em> quantify contamination.</p>
+    <div class="note">
+      <div class="row"><span>Resolved (official harness)</span><span class="v">129 / 300 = 43.0%</span></div>
+      <div class="row"><span>Of 129 resolved — byte-identical to gold fix (possible recall)</span><span class="v">34 (26%)</span></div>
+      <div class="row"><span>Of 129 resolved — partial overlap with gold</span><span class="v">70 (54%)</span></div>
+      <div class="row"><span>Of 129 resolved — a <em>different</em> approach (genuine reasoning)</span><span class="v">25 (19%)</span></div>
+      <div class="row"><span>Beats every Claude-3.5-Sonnet system on Lite, at</span><span class="v">~20× lower cost</span></div>
+    </div>
+  </section>
+
+</div>
+
+<footer>
+  <div class="wrap">
+    <strong>abuddi</strong> · open source · <a href="https://github.com/superness/abuddi">github.com/superness/abuddi</a><br>
+    SWE-bench Lite 43.0% · <a href="https://github.com/SWE-bench/experiments/pull/451">submission #451</a> · built by <a href="https://www.patattack.com/">Patrick Walker</a>
+  </div>
+</footer>
+
+</body>
+</html>
