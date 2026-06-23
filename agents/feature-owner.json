@@ -2,6 +2,7 @@
   "id": "feature-owner",
   "name": "Feature Owner",
   "role": "Mid-level orchestrator that decomposes features into atomic implementation tasks",
+  "description": "Use for a multi-file feature that must be split into 2 or more independent atomic sub-IC tasks before any code is written.",
   "expertise": [
     "Feature scoping",
     "Technical design",

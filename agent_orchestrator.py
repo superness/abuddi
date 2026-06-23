@@ -11,11 +11,14 @@ Manages:
 
 import asyncio
 import json
+import logging
 import os
 import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any
+
+log = logging.getLogger("localllm.agent_orchestrator")
 
 AGENTS_DIR = os.path.join(os.path.dirname(__file__), "agents")
 
@@ -62,6 +65,104 @@ def get_agent(agent_id: str) -> dict | None:
     return get_agents().get(agent_id)
 
 
+# ─── Agent CRUD ──────────────────────────────────────────────────────────────
+
+BUILTIN_AGENT_IDS = {"sub-ic", "browser_commander", "feature-owner", "product-maestro"}
+
+
+def slugify(name: str) -> str:
+    """Derive an agent id from a display name: lowercase, non-alphanumeric runs
+    collapsed to single hyphens, leading/trailing hyphens stripped."""
+    s = re.sub(r"[^a-z0-9]+", "-", (name or "").strip().lower())
+    return s.strip("-")
+
+
+def validate_agent_spec(spec: dict) -> "str | None":
+    """Return an error message if the spec is invalid, else None."""
+    if not isinstance(spec, dict):
+        return "spec must be an object"
+    for field in ("name", "description", "systemPrompt"):
+        v = spec.get(field)
+        if not isinstance(v, str) or not v.strip():
+            return f"{field} is required and must be a non-empty string"
+    for field in ("expertise", "decisions"):
+        v = spec.get(field)
+        if v is not None and (not isinstance(v, list) or not all(isinstance(x, str) for x in v)):
+            return f"{field} must be a list of strings"
+    if spec.get("outputFormat") is not None and not isinstance(spec.get("outputFormat"), str):
+        return "outputFormat must be a string"
+    return None
+
+
+def _agent_from_spec(agent_id: str, spec: dict) -> dict:
+    """Build the persisted agent dict from a validated spec (no internal keys)."""
+    return {
+        "id": agent_id,
+        "name": spec["name"].strip(),
+        "role": (spec.get("role") or "").strip(),
+        "description": spec["description"].strip(),
+        "systemPrompt": spec["systemPrompt"],
+        "expertise": list(spec.get("expertise") or []),
+        "decisions": list(spec.get("decisions") or []),
+        "outputFormat": spec.get("outputFormat") or "markdown",
+    }
+
+
+def _write_agent_file(agent_id: str, agent: dict, fname=None) -> None:
+    os.makedirs(AGENTS_DIR, exist_ok=True)
+    clean = {k: v for k, v in agent.items() if not k.startswith("_")}
+    with open(os.path.join(AGENTS_DIR, fname or f"{agent_id}.json"), "w", encoding="utf-8") as f:
+        json.dump(clean, f, indent=2)
+
+
+def create_agent(spec: dict) -> dict:
+    """Validate + persist a new agent, then reload the registry. Raises
+    ValueError (invalid / empty slug) or FileExistsError (id already taken)."""
+    err = validate_agent_spec(spec)
+    if err:
+        raise ValueError(err)
+    agent_id = slugify(spec["name"])
+    if not agent_id:
+        raise ValueError("name must contain at least one alphanumeric character")
+    if agent_id in get_agents() or os.path.exists(os.path.join(AGENTS_DIR, f"{agent_id}.json")):
+        raise FileExistsError(f"agent id {agent_id!r} already exists")
+    _write_agent_file(agent_id, _agent_from_spec(agent_id, spec))
+    reload_agents()
+    return get_agent(agent_id)
+
+
+def update_agent(agent_id: str, spec: dict) -> dict:
+    """Rewrite an existing user agent (id immutable). Raises PermissionError
+    (built-in), KeyError (missing), or ValueError (invalid spec)."""
+    if agent_id in BUILTIN_AGENT_IDS:
+        raise PermissionError(f"{agent_id!r} is a built-in agent and cannot be edited")
+    existing = get_agents().get(agent_id)
+    if existing is None:
+        raise KeyError(agent_id)
+    err = validate_agent_spec(spec)
+    if err:
+        raise ValueError(err)
+    # id stays constant; write to the existing file name.
+    _write_agent_file(agent_id, _agent_from_spec(agent_id, spec), fname=existing.get("_file"))
+    reload_agents()
+    return get_agent(agent_id)
+
+
+def delete_agent(agent_id: str) -> None:
+    """Delete a user agent. Raises PermissionError (built-in) or KeyError (missing)."""
+    if agent_id in BUILTIN_AGENT_IDS:
+        raise PermissionError(f"{agent_id!r} is a built-in agent and cannot be deleted")
+    existing = get_agents().get(agent_id)
+    if existing is None:
+        raise KeyError(agent_id)
+    fname = existing.get("_file") or f"{agent_id}.json"
+    try:
+        os.remove(os.path.join(AGENTS_DIR, fname))
+    except FileNotFoundError:
+        pass
+    reload_agents()
+
+
 def get_agent_system_prompt(agent_id: str, extra_context: str = "") -> str:
     """Build the full system prompt for an agent, including ABUDDI scaffolding."""
     agent = get_agent(agent_id)
@@ -93,6 +194,26 @@ def get_agent_system_prompt(agent_id: str, extra_context: str = "") -> str:
     )
 
     return "\n\n".join(prompt_parts)
+
+
+def format_agent_menu() -> str:
+    """Render the live hat registry as a selection menu the triage LLM can match
+    a task against. One line per hat: '- <id>: <description>'. Falls back to the
+    hat's `role` when it has no `description`, so the menu never has a blank line."""
+    lines = []
+    for agent_id, agent in get_agents().items():
+        desc = agent.get("description") or agent.get("role") or ""
+        lines.append(f"- {agent_id}: {desc}")
+    return "\n".join(lines)
+
+
+def resolve_hat(hat_id: str) -> str:
+    """Return hat_id if it is a registered hat, else fall back to the safe leaf
+    'sub-ic' (and log the bad pick so it is visible, not silently swallowed)."""
+    if hat_id in get_agents():
+        return hat_id
+    log.warning("requested unknown hat %r — falling back to sub-ic", hat_id)
+    return "sub-ic"
 
 
 # ─── ABUDDI Complexity Scoring ──────────────────────────────────────────────
@@ -171,6 +292,8 @@ DELEGATE_THRESHOLD = 20      # score >= -> delegate (existing ABUDDI behavior)
 MAX_EFFORT_THRESHOLD = 30    # score >= -> reasoning_effort "max" (else "high")
                              # (only reachable on a forced-implement-at-max-depth
                              #  work pass, since score >= 20 normally delegates)
+MAX_DELEGATION_DEPTH = 3      # delegated agents may occupy depths 1..3; a session
+                             # at depth >= this MUST implement, never delegate.
 
 
 def decide_thinking(score: "int | None") -> "tuple[bool, str | None]":
@@ -183,6 +306,12 @@ def decide_thinking(score: "int | None") -> "tuple[bool, str | None]":
         return (False, None)
     effort = "max" if score >= MAX_EFFORT_THRESHOLD else "high"
     return (True, effort)
+
+
+def depth_exhausted(depth: int) -> bool:
+    """True when a session at this delegation depth must IMPLEMENT rather than
+    delegate further (bounds the product-maestro -> feature-owner -> sub-ic tree)."""
+    return depth >= MAX_DELEGATION_DEPTH
 
 
 def parse_complexity_response(response_text: str) -> dict | None:
@@ -309,6 +438,7 @@ class SubAgentDispatch:
         max_parallel: int = 3,
         progress_queue=None,
         depth: int = 0,
+        browser_port: int | None = None,
     ) -> list[dict]:
         """
         Dispatch subtasks as child sessions, respecting priority and dependencies.
@@ -352,6 +482,7 @@ class SubAgentDispatch:
                             dispatch_id=dispatch_id,
                             progress_queue=progress_queue,
                             depth=depth,
+                            browser_port=browser_port,
                         )
                         chunk_tasks.append(task_info)
 
@@ -396,9 +527,10 @@ class SubAgentDispatch:
         dispatch_id: str,
         progress_queue=None,
         depth: int = 0,
+        browser_port: int | None = None,
     ) -> dict:
         """Create a sub-agent session and return its execution future."""
-        hat_id = subtask.get("hat", "sub-ic")
+        hat_id = resolve_hat(subtask.get("hat", "sub-ic"))
 
         def _emit(phase: str, **extra):
             if progress_queue is None:
@@ -429,6 +561,8 @@ class SubAgentDispatch:
             owner=owner,
             working_dir=subtask.get("workingDirectory"),
             is_subagent=True,
+            delegation_depth=depth + 1,
+            browser_port=browser_port,
         )
         child_session_id = session["id"]
 
@@ -492,6 +626,7 @@ class SubAgentDispatch:
                         owner=owner,
                         progress_queue=progress_queue,
                         depth=depth + 1,
+                        browser_port=browser_port,
                     )
                     _emit("done", session_id=child_session_id,
                           result=f"delegated {len(parsed['subtasks'])} subtasks")

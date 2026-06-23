@@ -9,6 +9,7 @@ from typing import AsyncIterator
 
 from backends import BACKENDS, get_backend, DEFAULT_MODEL
 from safety import prune_history, sanitize_history, safe_dispatch
+import browser_lease
 from tools import TOOL_SCHEMAS
 import obslog
 import memory as _memory
@@ -161,7 +162,11 @@ def build_system_prompt(
         "  - RECORD facts with knowledge_fact() when you establish stable understanding\n"
         "  - LOG learnings with knowledge_learn() after completing work or finding something unexpected\n"
         "  - CAPTURE open questions with knowledge_question() when you hit something unresolved\n"
-        "  - CLOSE questions with knowledge_resolve() when you find the answer"
+        "  - CLOSE questions with knowledge_resolve() when you find the answer\n"
+        "\nA background curator periodically re-verifies your stored facts and flags "
+        "ones it can't confirm as STALE or UPDATED. If you are about to rely on a fact "
+        "that looks outdated or suspect, call knowledge_revalidate('<topic>') to "
+        "re-verify it on demand before trusting it."
     )
 
     # Shared 3-tier Working Memory section
@@ -293,6 +298,8 @@ def create_session(
     working_dir: str | None = None,
     model: str | None = None,
     is_subagent: bool = False,
+    delegation_depth: int = 0,
+    browser_port: int | None = None,
 ) -> dict:
     """Create a new chat session.
 
@@ -317,6 +324,8 @@ def create_session(
         "working_dir": working_dir,
         "created_at": _now(),
         "is_subagent": is_subagent,
+        "delegation_depth": delegation_depth,
+        "browser_port": browser_port,
         "history": [
             {"role": "system", "content": system_prompt}
         ],
@@ -402,6 +411,12 @@ async def _generate_and_store_title(session: dict, session_path: str) -> str | N
         return None
     title = await _title.generate_title(first_user, _title.first_assistant_text(history))
     if not title:
+        # LLM title failed/empty — fall back to a heuristic so we persist a
+        # summary and never re-attempt this session on every open. Without this
+        # the same untitled sessions are re-scanned and re-sent to the LLM on
+        # every app launch (the cause of perpetual title-backfill load).
+        title = _title.heuristic_summary(history)
+    if not title:
         return None
     session["summary"] = title
     try:
@@ -411,32 +426,67 @@ async def _generate_and_store_title(session: dict, session_path: str) -> str | N
     return title
 
 
-async def stream_session_summaries(owner: str = "local"):
-    """Backfill missing titles for an owner's sessions, yielding
-    {"session_id", "text"} as each completes. Bounded to 3 concurrent flash
-    calls. Sessions that already have a summary, have <=1 message, or whose
-    generation fails produce no event."""
+def _summary_scan_targets(owner: str = "local") -> list:
+    """Blocking scan for sessions still needing a title.
+
+    Uses the cheap .meta sidecar to skip already-titled (or too-short) sessions
+    WITHOUT parsing their — possibly multi-MB — bodies; only genuine candidates
+    are full-parsed. Run this off the event loop (via asyncio.to_thread) so a
+    large session store can never block the server. Returns [(path, data), ...].
+    """
     owner = _safe_owner(owner)
     targets = []
     try:
         names = os.listdir(SESSIONS_DIR)
     except FileNotFoundError:
-        return
+        return targets
     for fn in names:
         if not (fn.endswith(".json") and fn.startswith(owner + "_")):
             continue
         path = os.path.join(SESSIONS_DIR, fn)
+        # Cheap pre-filter from the fresh sidecar — no full body read.
+        meta = None
+        meta_path = _meta_path(path)
+        try:
+            if os.path.getmtime(meta_path) >= os.path.getmtime(path):
+                with open(meta_path, encoding="utf-8") as f:
+                    meta = _json.load(f)
+        except Exception:
+            meta = None
+        if meta is not None and (
+            meta.get("summary_generated") or meta.get("message_count", 0) <= 1
+        ):
+            continue  # already titled / too short — skip without parsing the body
+        # Candidate (or stale/missing sidecar): confirm against the full body.
         try:
             with open(path, encoding="utf-8") as f:
                 data = _json.load(f)
         except Exception:
             continue
+        if meta is None:
+            try:  # self-heal the sidecar we had to parse anyway
+                with open(meta_path, "w", encoding="utf-8") as f:
+                    _json.dump(_session_meta_record(data, path), f)
+            except OSError:
+                pass
         if len(data.get("history", [])) <= 1:
             continue
         if not _title._needs_title(data):
             continue
         targets.append((path, data))
+    return targets
 
+
+async def stream_session_summaries(owner: str = "local"):
+    """Backfill missing titles for an owner's sessions, yielding
+    {"session_id", "text"} as each completes. Bounded to 3 concurrent flash
+    calls. Sessions that already have a summary, have <=1 message, or whose
+    generation fails produce no event.
+
+    The target scan runs in a worker thread and reads only the small .meta
+    sidecars for already-titled sessions, so opening the app never blocks the
+    server's event loop on the full session store."""
+    targets = await asyncio.to_thread(_summary_scan_targets, owner)
     if not targets:
         return
 
@@ -547,6 +597,12 @@ def delete_session(session_id: str, owner: str = "local") -> None:
     try:
         os.remove(os.path.join(SESSIONS_DIR, ".meta", os.path.basename(session_path)))
     except OSError:
+        pass
+    # Session memory is per-conversation and ephemeral — drop its namespace too,
+    # otherwise session_{id} memory accumulates forever after the session is gone.
+    try:
+        _memory.clear_namespace("session", f"session_{session_id}")
+    except Exception:
         pass
     _broadcast(session_id, "session_deleted", {})
 
@@ -678,7 +734,13 @@ async def chat_session(
         yield {"event": "error", "data": {"message": f"Backend init failed: {e}"}}
         return
 
-    request_config = {"model": session.get("model") or DEFAULT_MODEL}
+    browser_port = browser_port if browser_port is not None else session.get("browser_port")
+    holds_browser = False
+    request_config = {
+        "model": session.get("model") or DEFAULT_MODEL,
+        "delegation_depth": session.get("delegation_depth", 0),
+        "browser_port": browser_port,
+    }
 
     def _save_session() -> None:
         _write_session(session_path, session)
@@ -701,7 +763,13 @@ async def chat_session(
                     yield {"event": "token", "data": {"text": chunk["text"]}}
                     _broadcast(session_id, "token", {"text": chunk["text"]})
                 elif ctype == "subagent":
-                    # abuddi-deepseek delegation progress — forward to UI verbatim
+                    # This run is delegating to children — it is no longer driving
+                    # the browser itself, so hand the lease back so browser-using
+                    # children can acquire it (avoids a 120s self-busy stall).
+                    if holds_browser and browser_port:
+                        browser_lease.release(browser_port)
+                        holds_browser = False
+                        _broadcast(session_id, "browser_lease", {"state": "released", "reason": "delegating"})
                     yield {"event": "subagent", "data": chunk["data"]}
                     _broadcast(session_id, "subagent", chunk["data"])
                 elif ctype == "response":
@@ -761,6 +829,20 @@ async def chat_session(
                         history.append({"role": "tool", "tool_call_id": call_id,
                                         "content": answer, "timestamp": _now()})
                     else:
+                        if name.startswith("browser_") and browser_port and not holds_browser:
+                            yield {"event": "browser_wait", "data": {"port": browser_port}}
+                            _broadcast(session_id, "browser_lease", {"state": "wait", "tool": name})
+                            got = await browser_lease.acquire(browser_port, 120)
+                            if got:
+                                holds_browser = True
+                                _broadcast(session_id, "browser_lease", {"state": "acquired"})
+                            else:
+                                busy = "Error: browser busy — another agent holds it; try again later."
+                                yield {"event": "tool_result", "data": {"name": name, "result": busy}}
+                                _broadcast(session_id, "tool_result", {"name": name, "result": busy})
+                                history.append({"role": "tool", "tool_call_id": call_id,
+                                                "content": busy, "timestamp": _now()})
+                                continue
                         result = await asyncio.get_running_loop().run_in_executor(
                             None, safe_dispatch, name, args, browser_port,
                             session.get("working_dir"))
@@ -802,6 +884,9 @@ async def chat_session(
         log.error("chat_session error: %s", e, exc_info=True)
         yield {"event": "error", "data": {"message": str(e)}}
     finally:
+        if holds_browser and browser_port:
+            browser_lease.release(browser_port)
+            _broadcast(session_id, "browser_lease", {"state": "released"})
         _broadcast(session_id, "chat_done", {})
         # Clean up ask queue + cancel flag
         if session_id in _ask_queues:

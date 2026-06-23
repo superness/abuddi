@@ -41,6 +41,10 @@ from agent_orchestrator import (
     get_agents,
     get_agent,
     reload_agents,
+    create_agent,
+    update_agent,
+    delete_agent,
+    BUILTIN_AGENT_IDS,
     get_orchestrator,
     set_orchestrator_engine,
     ABUDDI_SYSTEM_PROMPT,
@@ -271,6 +275,7 @@ def list_agents():
             "role": agent.get("role", ""),
             "decisions": agent.get("decisions", []),
             "expertise": agent.get("expertise", [])[:3],  # Top 3
+            "builtin": agent_id in BUILTIN_AGENT_IDS,
         }
         for agent_id, agent in agents.items()
     ]
@@ -282,7 +287,7 @@ def get_agent_detail(agent_id: str):
     agent = get_agent(agent_id)
     if not agent:
         raise HTTPException(status_code=404, detail=f"Agent {agent_id!r} not found")
-    return agent
+    return {**agent, "builtin": agent_id in BUILTIN_AGENT_IDS}
 
 
 @app.post("/agents/reload")
@@ -290,6 +295,42 @@ def reload_agents_endpoint():
     """Reload agent definitions from disk."""
     count = len(reload_agents())
     return {"reloaded": count, "agents": list(get_agents().keys())}
+
+
+@app.post("/agents", status_code=201)
+def create_agent_route(body: dict):
+    """Create a new agent hat from a spec (name, description, systemPrompt + optional)."""
+    try:
+        return create_agent(body)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except FileExistsError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
+@app.put("/agents/{agent_id}")
+def update_agent_route(agent_id: str, body: dict):
+    """Edit an existing user agent (built-ins are read-only)."""
+    try:
+        return update_agent(agent_id, body)
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Agent {agent_id!r} not found")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/agents/{agent_id}")
+def delete_agent_route(agent_id: str):
+    """Delete a user agent (built-ins are read-only)."""
+    try:
+        delete_agent(agent_id)
+        return {"deleted": agent_id}
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Agent {agent_id!r} not found")
 
 
 # ─── ABUDDI Endpoints ────────────────────────────────────────────────────────

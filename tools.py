@@ -7,7 +7,6 @@ import urllib.error
 import knowledge as _knowledge
 import memory as _memory
 import grimoire as _grimoire
-import brain_worms as _brainworms
 import git_workflow as _gitwf
 import obslog
 
@@ -269,46 +268,45 @@ def knowledge_list() -> str:
     return "\n".join(lines)
 
 
-def curator_revalidate() -> str:
-    """
-    Manually trigger the Knowledge Curator to revalidate all stale facts.
-    This spawns curator subagents that inspect the codebase to verify
-    each fact is still accurate.
-    
-    Note: This runs synchronously from the tool — for large sweeps, the
-    brain worm knowledge_curator is the preferred async path. Use this
-    tool to trigger an immediate check of a small number of facts.
-    
-    Returns a summary of what was done.
-    """
-    import curator as _curator
-    # We need the engine — use a late import to avoid circular deps
-    # The engine will be passed by the tool dispatcher in engine.py
-    # For now, this is a placeholder that calls revalidate_all_facts
-    # with a reference to the engine (set via set_curator_engine)
-    import brain_worms as _bw
-    engine = getattr(_bw, '_curator_engine', None)
-    if engine is None:
-        return "Error: Curator engine not initialized. The brain worm scheduler must be started first."
-    
+def knowledge_revalidate(topic: str | None = None) -> str:
+    """Re-verify knowledge fact(s) against the live codebase via the curator.
+    Backed by the knowledge curator (brain_worms._curator_engine / curator.py).
+    Pass a `topic` to re-check ONE fact you doubt (fast — one subagent); omit it
+    to sweep all stale facts. Returns the verdict(s): VERIFIED / STALE / UPDATED /
+    UNCERTAIN."""
     import asyncio
-    try:
-        loop = asyncio.get_running_loop()
-        records = loop.run_until_complete(_curator.revalidate_all_facts(engine))
-    except RuntimeError:
-        # No running loop — create one
-        records = asyncio.run(_curator.revalidate_all_facts(engine))
-    
+    import curator as _curator
+    import knowledge as _knowledge
+    import brain_worms as _bw
+
+    engine = getattr(_bw, "_curator_engine", None)
+    if engine is None:
+        return "Error: curator engine unavailable (the brain-worm scheduler must be started first)."
+
+    def _run(coro):
+        # The tool runs in a worker thread (run_in_executor) with no running loop.
+        try:
+            return asyncio.run(coro)
+        except RuntimeError:
+            loop = asyncio.new_event_loop()
+            try:
+                return loop.run_until_complete(coro)
+            finally:
+                loop.close()
+
+    if topic:
+        facts = _knowledge._load().get("facts", {})
+        if topic not in facts:
+            return f"Error: no fact named {topic!r}."
+        v = _run(_curator._revalidate_one_fact(topic, facts[topic], engine))
+        return f"{v.get('verdict', '?')}: '{topic}' — {v.get('evidence', '')}".strip()
+
+    records = _run(_curator.revalidate_all_facts(engine))
     if not records:
-        return "📋 Curator: No facts needed revalidation."
-    
-    lines = [f"📋 Curator sweep complete — {len(records)} fact(s) processed:"]
+        return "No facts needed revalidation."
+    lines = [f"Revalidated {len(records)} fact(s):"]
     for r in records:
-        icon = {"VERIFIED": "✅", "STALE": "🗑️", "UPDATED": "🔄", "UNCERTAIN": "❓"}.get(r['verdict'], "❓")
-        if r['verdict'] == 'UPDATED':
-            lines.append(f"  {icon} {r['topic']}: updated to \"{r.get('new_text', '')[:100]}...\"")
-        else:
-            lines.append(f"  {icon} {r['topic']}: {r['verdict']} — {r.get('evidence', '')[:100]}")
+        lines.append(f"  {r.get('verdict', '?')}: '{r.get('topic', '?')}'")
     return "\n".join(lines)
 
 
@@ -466,65 +464,6 @@ def grimoire_list_endowed() -> str:
     List all currently endowed grimoires with their IDs and titles.
     """
     return _grimoire.list_endowed()
-
-
-# ─── Brain Worms Tools ──────────────────────────────────────────────────────
-# Async background worms that dig through session memory and history.
-
-
-def brainworms_status() -> str:
-    """
-    Get the status of all brain worms — which are running, intervals, total sightings.
-    """
-    status = _brainworms.get_worm_status()
-    lines = ["🧠 Brain Worms Status:"]
-    lines.append(f"  Scheduler running: {status['scheduler_running']}")
-    lines.append(f"  Total sightings: {status['total_sightings']}")
-    for name, info in status['worms'].items():
-        emoji = "🐛" if info['enabled'] else "💤"
-        interval_min = info['interval_seconds'] / 60
-        lines.append(f"  {emoji} {name}: {'enabled' if info['enabled'] else 'disabled'} (every {interval_min:.0f} min)")
-    return "\n".join(lines)
-
-
-def brainworms_sightings(limit: int = 20, worm: str | None = None) -> str:
-    """
-    Get recent brain worm sightings. Optionally filter by worm type ('reminder', 'pattern', 'meta').
-    """
-    result = _brainworms.get_sightings(limit=limit, worm=worm)
-    sightings = result['sightings']
-    if not sightings:
-        return "🧠 No brain worm sightings."
-    lines = [f"🧠 Brain Worm Sightings ({len(sightings)} of {result['total']} total):"]
-    for s in sightings:
-        ts = s.get('timestamp', '')[-12:-7]  # just HH:MM
-        worm_icon = {"reminder": "🔔", "pattern": "🔁", "meta": "🔍"}.get(s['worm'], "🐛")
-        lines.append(f"  [{ts}] {worm_icon} {s['worm']}: {s['preview']}")
-    return "\n".join(lines)
-
-
-def brainworms_burrow(worm: str | None = None) -> str:
-    """
-    Trigger an immediate brain worm burrow. All worms run if no type is specified.
-    worm can be 'reminder', 'pattern', or 'meta'.
-    """
-    result = _brainworms.manual_burrow(worm_name=worm)
-    if "error" in result:
-        return f"Error: {result['error']}"
-    return f"🧠 {result['message']}"
-
-
-def brainworms_configure(worm: str, enabled: bool | None = None, interval_seconds: int | None = None) -> str:
-    """
-    Configure a brain worm: enable/disable it or change its interval.
-    worm: 'reminder', 'pattern', or 'meta'
-    """
-    result = _brainworms.set_worm_config(worm, enabled=enabled, interval_seconds=interval_seconds)
-    if "error" in result:
-        return f"Error: {result['error']}"
-    status = "enabled" if result['enabled'] else "disabled"
-    interval_min = result['interval_seconds'] / 60
-    return f"🧠 Worm '{worm}' set to {status}, checking every {interval_min:.0f} minutes."
 
 
 # ─── Git Workflow Tools (branch → commit → Claude review → merge) ─────────
@@ -737,6 +676,23 @@ def browser_screenshot(path=None, _browser_port=0):
     return f"Error: {(data or {}).get('error', 'screenshot failed')}" if isinstance(data, dict) else str(data)
 
 
+def create_agent(name: str, description: str, systemPrompt: str,
+                 role: str = "", expertise=None, decisions=None,
+                 outputFormat: str = "markdown") -> str:
+    """Create a new agent hat. Returns a short status string."""
+    import agent_orchestrator as _ao
+    spec = {
+        "name": name, "description": description, "systemPrompt": systemPrompt,
+        "role": role, "expertise": expertise or [], "decisions": decisions or [],
+        "outputFormat": outputFormat,
+    }
+    try:
+        agent = _ao.create_agent(spec)
+        return f"Created agent '{agent['id']}'. It is now selectable for delegation."
+    except (ValueError, FileExistsError) as e:
+        return f"Error creating agent: {e}"
+
+
 # ─── Tool Registry ─────────────────────────────────────────────────────────
 
 TOOLS = {
@@ -763,8 +719,7 @@ TOOLS = {
     "knowledge_learn": knowledge_learn,
     "knowledge_question": knowledge_question,
     "knowledge_resolve": knowledge_resolve,
-    # Knowledge Curator
-    "curator_revalidate": curator_revalidate,
+    "knowledge_revalidate": knowledge_revalidate,
     # Working Memory (3-tier shared)
     "memory_get": memory_get,
     "memory_set": memory_set,
@@ -783,17 +738,14 @@ TOOLS = {
     "grimoire_endow": grimoire_endow,
     "grimoire_unequip": grimoire_unequip,
     "grimoire_list_endowed": grimoire_list_endowed,
-    # Brain Worms (async background memory diggers)
-    "brainworms_status": brainworms_status,
-    "brainworms_sightings": brainworms_sightings,
-    "brainworms_burrow": brainworms_burrow,
-    "brainworms_configure": brainworms_configure,
     # Git Workflow (branch → commit → Claude review → merge)
     "code_workflow_start": code_workflow_start,
     "code_workflow_submit": code_workflow_submit,
     "code_workflow_status": code_workflow_status,
     "code_workflow_merge": code_workflow_merge,
     "code_workflow_abort": code_workflow_abort,
+    # Agent Management
+    "create_agent": create_agent,
 }
 
 TOOL_SCHEMAS = [
@@ -997,9 +949,20 @@ TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
-            "name": "curator_revalidate",
-            "description": "Manually trigger the Knowledge Curator to revalidate all stale facts in the knowledge base. The curator spawns inspection agents that read files, check code, and verify each fact is still accurate. Facts older than 7 days are checked. Returns a sweep summary.",
-            "parameters": {"type": "object", "properties": {}, "required": []},
+            "name": "knowledge_revalidate",
+            "description": (
+                "Re-verify a stored knowledge fact against the live codebase. Pass a "
+                "topic to re-check one fact you doubt or that looks stale (fast); omit "
+                "it to sweep all stale facts. Returns verdicts (VERIFIED/STALE/UPDATED/"
+                "UNCERTAIN)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "topic": {"type": "string", "description": "The fact topic to re-verify (optional; omit to sweep all stale facts)"},
+                },
+                "required": [],
+            },
         },
     },
     # ── 3-Tier Working Memory (shared across sessions/agents/meta) ──────
@@ -1249,60 +1212,6 @@ TOOL_SCHEMAS = [
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
-    # ── Brain Worms (async background memory diggers) ───────────────────
-    {
-        "type": "function",
-        "function": {
-            "name": "brainworms_status",
-            "description": "Get the status of all brain worms — which are running, intervals, total sightings.",
-            "parameters": {"type": "object", "properties": {}, "required": []},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "brainworms_sightings",
-            "description": "Get recent brain worm sightings. These are async background tasks that dig through session memory finding reminders and repeating patterns. Optionally filter by worm type ('reminder', 'pattern', 'meta').",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "limit": {"type": "number", "description": "Number of recent sightings to return (default 20)"},
-                    "worm": {"type": "string", "description": "Optional filter: 'reminder', 'pattern', or 'meta'"},
-                },
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "brainworms_burrow",
-            "description": "Trigger an immediate brain worm burrow. All worms run if no type is specified. worm can be 'reminder', 'pattern', or 'meta'.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "worm": {"type": "string", "description": "Optional: 'reminder', 'pattern', or 'meta' to run a specific worm"},
-                },
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "brainworms_configure",
-            "description": "Configure a brain worm: enable/disable it or change its interval. worm: 'reminder', 'pattern', or 'meta'.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "worm": {"type": "string", "description": "Worm name: 'reminder', 'pattern', or 'meta'"},
-                    "enabled": {"type": "boolean", "description": "Enable or disable this worm"},
-                    "interval_seconds": {"type": "number", "description": "Interval in seconds between burrows"},
-                },
-                "required": ["worm"],
-            },
-        },
-    },
     # ── Git Workflow (branch → commit → ClaudePlus review → merge) ────
     {
         "type": "function",
@@ -1393,4 +1302,28 @@ TOOL_SCHEMAS = [
         "description": "Capture a PNG screenshot of the current integrated-browser page. Use this to verify a page renders (screenshot-verify) or for user studies — native, no puppeteer/headless needed.",
         "parameters": {"type": "object", "properties": {
             "path": {"type": "string", "description": "Absolute file path to save the PNG (e.g. C:\\\\github\\\\.arms\\\\screenshots\\\\page.png). If omitted, saved to a temp file."}}, "required": []}}},
+    {
+        "type": "function",
+        "function": {
+            "name": "create_agent",
+            "description": (
+                "Create a new specialist agent ('hat') that can be delegated to. "
+                "Use when the user asks you to make a new agent/role. The agent "
+                "becomes selectable for delegation immediately."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Display name; its id is slugified from this"},
+                    "description": {"type": "string", "description": "One-line 'use this agent when…' trigger that the orchestrator matches tasks against"},
+                    "systemPrompt": {"type": "string", "description": "The agent's full system prompt / instructions"},
+                    "role": {"type": "string", "description": "Short role label (optional)"},
+                    "expertise": {"type": "array", "items": {"type": "string"}, "description": "Skill tags (optional)"},
+                    "decisions": {"type": "array", "items": {"type": "string"}, "description": "Decision markers the agent may emit, e.g. IMPLEMENT (optional)"},
+                    "outputFormat": {"type": "string", "description": "e.g. markdown or json (optional)"},
+                },
+                "required": ["name", "description", "systemPrompt"],
+            },
+        },
+    },
 ]

@@ -20,15 +20,18 @@ import openai
 from agent_orchestrator import (
     get_agent,
     get_agent_system_prompt,
+    format_agent_menu,
+    resolve_hat,
     ABUDDI_SYSTEM_PROMPT,
     parse_delegation_markers,
     get_orchestrator,
     parse_complexity_response,
     decide_thinking,
     DELEGATE_THRESHOLD,
+    depth_exhausted,
 )
 
-TRIAGE_PROMPT = """You are a task-triage classifier. Score the user's LATEST request
+TRIAGE_PROMPT_TEMPLATE = """You are a task-triage classifier. Score the user's LATEST request
 using the ABUDDI complexity framework, then decide IMPLEMENT or DELEGATE. Do NOT do
 the work and do NOT call tools.
 
@@ -40,11 +43,25 @@ COMPLEXITY_SCORE: <integer 6-60>
 CODE_WORK: <YES if the request involves writing, editing, refactoring, or debugging code or files; NO for explanations, questions, or general chat>
 MAESTRO_DECISION: <IMPLEMENT if score < 20, else DELEGATE>
 
-If and only if DELEGATE, append one or more blocks (one per agent):
+If and only if DELEGATE, append two or more blocks (one per agent). Choose each
+agent's "hat" from this roster, picking the best fit for that slice of work:
+
+{menu}
+
+Use a leaf hat (sub-ic, browser_commander) for work that can be done directly; use
+feature-owner or product-maestro only for a slice that itself needs further
+decomposition.
+
 [SUBTASK]
-{"name": "short name", "hat": "feature-owner", "priority": 1, "context": "everything the agent needs to work independently", "workingDirectory": "C:/github/deepconsole"}
+{{"name": "short name", "hat": "<id from the roster above>", "priority": 1, "context": "everything the agent needs to work independently", "workingDirectory": "C:/github/deepconsole"}}
 [/SUBTASK]
 """
+
+
+def build_triage_prompt() -> str:
+    """Build the triage system prompt with the live hat menu injected, so the
+    classifier picks a fit hat per subtask instead of a hardcoded default."""
+    return TRIAGE_PROMPT_TEMPLATE.format(menu=format_agent_menu())
 
 log = logging.getLogger("localllm.backends.abuddi_deepseek")
 
@@ -128,8 +145,11 @@ class AbuddiDeepSeekBackend:
         pro, else flash) and the thinking decision (computed from the score). The
         caller does not pick a model — there is no manual selection.
         """
+        depth = (config or {}).get("delegation_depth", 0)
+        browser_port = (config or {}).get("browser_port")
+
         # Phase 1: triage
-        triage = await self._triage(messages)
+        triage = await self._triage(messages, depth)
         score = triage["score"]
 
         # Phase 2a: delegate (score >= DELEGATE_THRESHOLD).
@@ -140,7 +160,7 @@ class AbuddiDeepSeekBackend:
         if (triage["decision"] == "DELEGATE"
                 and len(triage["subtasks"]) >= 2
                 and score >= DELEGATE_THRESHOLD):
-            async for ev in self._run_delegation(messages, triage["subtasks"]):
+            async for ev in self._run_delegation(messages, triage["subtasks"], depth, browser_port):
                 yield ev
             return
 
@@ -151,7 +171,7 @@ class AbuddiDeepSeekBackend:
         async for ev in self._work_pass(messages, tools, work_model, thinking, effort):
             yield ev
 
-    async def _triage(self, messages: list[dict]) -> dict:
+    async def _triage(self, messages: list[dict], depth: int = 0) -> dict:
         """Phase 1: a cheap flash, non-thinking, tool-free scoring pass.
 
         Returns {"score": int, "decision": "IMPLEMENT"|"DELEGATE",
@@ -161,7 +181,7 @@ class AbuddiDeepSeekBackend:
         """
         from safety import sanitize_history
         convo = sanitize_history([m for m in messages if m.get("role") != "system"])
-        triage_messages = [{"role": "system", "content": TRIAGE_PROMPT}] + convo
+        triage_messages = [{"role": "system", "content": build_triage_prompt()}] + convo
         try:
             resp = await self._client.chat.completions.create(
                 model="deepseek-v4-flash",
@@ -181,6 +201,9 @@ class AbuddiDeepSeekBackend:
         decision = parsed.get("decision") or "IMPLEMENT"
         code_match = re.search(r"CODE_WORK:\s*(YES|NO)", text, re.IGNORECASE)
         is_code = bool(code_match and code_match.group(1).upper() == "YES")
+        if depth_exhausted(depth) and decision == "DELEGATE":
+            log.info("delegation depth %d reached cap — forcing IMPLEMENT", depth)
+            decision = "IMPLEMENT"
         return {
             "score": score if score is not None else 0,
             "decision": decision,
@@ -291,7 +314,7 @@ class AbuddiDeepSeekBackend:
                "reasoning_content": full_reasoning or None,
                "tool_calls": normalized}
 
-    async def _run_delegation(self, messages, subtasks):
+    async def _run_delegation(self, messages, subtasks, depth=0, browser_port=None):
         """Phase 2a: dispatch sub-agents for the triage-selected subtasks and
         stream their progress + a synthesis. Mirrors the prior inline path."""
         yield {"type": "token", "text": "\n\n[ABUDDI] Delegating to sub-agents...\n"}
@@ -306,7 +329,7 @@ class AbuddiDeepSeekBackend:
                     "phase": "start",
                     "subtasks": [
                         {"name": st.get("name", "Unnamed Task"),
-                         "hat": st.get("hat", "sub-ic")}
+                         "hat": resolve_hat(st.get("hat", "sub-ic"))}
                         for st in subtasks
                     ],
                 },
@@ -318,6 +341,8 @@ class AbuddiDeepSeekBackend:
                     subtasks=subtasks,
                     parent_owner="local",
                     progress_queue=queue,
+                    depth=depth,
+                    browser_port=browser_port,
                 )
             )
 

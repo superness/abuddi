@@ -2,6 +2,7 @@
   "id": "browser_commander",
   "name": "Browser Commander",
   "role": "Direct conversational browser automation with live screenshot proof",
+  "description": "Use for any task that requires the live browser: navigate, click, fill forms, scrape content, or screenshot-verify a running page.",
   "expertise": [
     "Interactive browser automation",
     "Real-time web interaction",
