@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from typing import AsyncIterator
 
 from backends import BACKENDS, get_backend, DEFAULT_MODEL
-from safety import prune_history, sanitize_history, safe_dispatch
+from safety import prune_history, sanitize_history, safe_dispatch, bind_session_memory_namespace
 import browser_lease
 from tools import TOOL_SCHEMAS
 import obslog
@@ -173,9 +173,18 @@ def _build_session_context(session: dict) -> str:
     return "\n\n".join(parts)
 
 
+def session_identity_line(session_id: str) -> str:
+    """The prompt line that tells the model which session it is and therefore
+    which namespace its session-tier memory lives in."""
+    return (f"Session: {session_id}\n"
+            f"Your session-tier memory namespace is 'session_{session_id}' "
+            f"(memory_* tools with tier='session' default to it if you omit the namespace).")
+
+
 def build_system_prompt(
     working_dir: str | None = None,
     agent_hat: str | None = None,
+    session_id: str | None = None,
 ) -> str:
     """Build the standard system prompt with memory sections."""
     parts = [
@@ -183,6 +192,9 @@ def build_system_prompt(
         f"Working directory: {resolve_working_dir(working_dir)}\n"
         "Relative paths in file and command tools resolve against this directory.",
     ]
+    if session_id:
+        parts.append(session_identity_line(session_id))
+    session_ns = f"session_{session_id}" if session_id else "session_{id}"
 
     # Knowledge curation section
     parts.append(
@@ -207,7 +219,7 @@ def build_system_prompt(
         "turns, sessions, and agents. Future versions of you and other agents will read what you "
         "write here. Treat it as your shared scratchpad and long-term project memory.\n\n"
         "### The Three Tiers\n"
-        "  - **Session** (tier='session', namespace='session_{id}'): Per-conversation memory. "
+        f"  - **Session** (tier='session', namespace='{session_ns}'): Per-conversation memory. "
         "Automatically injected into your context. Use memory_set to persist notes within this "
         "conversation.\n"
         "  - **Agent** (tier='agent', namespace='agent_{hat}'): Per-agent-hat memory. Shared "
@@ -357,7 +369,11 @@ def create_session(
     # the tools' default cwd / relative-path base (safe_dispatch workspace).
     working_dir = resolve_working_dir(working_dir)
     if system_prompt is None:
-        system_prompt = build_system_prompt(working_dir=working_dir)
+        system_prompt = build_system_prompt(working_dir=working_dir, session_id=session_id)
+    elif f"Session: {session_id}" not in system_prompt:
+        # Caller-supplied prompts (delegated children, /maestro/dispatch) must
+        # also tell the model its session id, or session memory has no home.
+        system_prompt = system_prompt.rstrip() + "\n\n" + session_identity_line(session_id)
 
     session = {
         "id": session_id,
@@ -784,6 +800,11 @@ async def chat_session(
         "model": session.get("model") or DEFAULT_MODEL,
         "delegation_depth": session.get("delegation_depth", 0),
         "browser_port": browser_port,
+        # Passed explicitly so delegation can confine children to this session's
+        # working_dir (never scraped from the prompt).
+        "session_id": session_id,
+        "owner": owner,
+        "working_dir": resolve_working_dir(session.get("working_dir")),
     }
 
     def _save_session() -> None:
@@ -890,6 +911,7 @@ async def chat_session(
                         session_wd = resolve_working_dir(session.get("working_dir"))
                         if name.startswith(_WORKFLOW_TOOL_PREFIX) and isinstance(args, dict):
                             args = {**args, "working_dir": session_wd}
+                        args = bind_session_memory_namespace(name, args, session_id)
                         result = await asyncio.get_running_loop().run_in_executor(
                             None, safe_dispatch, name, args, browser_port,
                             session_wd)

@@ -35,31 +35,57 @@ def _find_repo(start: str) -> str | None:
         return None
 
 
-def _git_commit(path: str, message: str) -> None:
-    """Best-effort commit of the repo containing `path`. Never raises."""
+def _within(path: str, root: str) -> bool:
+    p = os.path.normcase(os.path.realpath(path))
+    r = os.path.normcase(os.path.realpath(root))
     try:
-        repo = _find_repo(path)
-        if not repo:
-            return
-        subprocess.run(["git", "-C", repo, "add", "-A"], capture_output=True, text=True)
+        return os.path.commonpath([p, r]) == r
+    except ValueError:
+        return False
+
+
+def _git_commit(path: str, message: str) -> bool:
+    """Best-effort commit of the changes UNDER directory `path` (an absolute,
+    existing directory inside a git repo). Only paths inside `path` are staged
+    and committed — never the rest of the repo. Never raises; True if a git
+    commit was attempted."""
+    try:
+        if not path or not os.path.isabs(path) or not os.path.isdir(path):
+            return False
+        if not _find_repo(path):
+            return False
+        subprocess.run(["git", "-C", path, "add", "-A", "--", "."],
+                       capture_output=True, text=True)
         subprocess.run(
-            ["git", "-C", repo, "commit", "-q", "-m", message,
-             "--author=DeepSeek AI <ai@deepconsole.local>"],
+            ["git", "-C", path, "commit", "-q", "-m", message,
+             "--author=DeepSeek AI <ai@deepconsole.local>", "--", "."],
             capture_output=True, text=True,
         )
+        return True
     except Exception:
-        pass  # a commit failure must never break the actual tool
+        return False  # a commit failure must never break the actual tool
 
 
-def git_checkpoint(working_dir: str | None, message: str) -> None:
-    """Public: commit all pending changes in the repo at `working_dir`.
+def git_checkpoint(working_dir: str | None, message: str,
+                   session_root: str | None = None) -> bool:
+    """Public: commit pending changes under the session's `working_dir`.
 
     Called after a sub-agent finishes so each unit of delegated work becomes a
-    recoverable commit. No-op if working_dir is unknown or not in a git repo.
+    recoverable commit. Refuses (no-op, returns False) unless `working_dir` is
+    an absolute, existing directory inside a git repo — a relative path such
+    as "." would otherwise mean the BACKEND PROCESS cwd. If `session_root` is
+    given, `working_dir` must also lie inside it.
     """
-    if not working_dir:
-        return
-    _git_commit(working_dir, message)
+    if not working_dir or not os.path.isabs(working_dir) or not os.path.isdir(working_dir):
+        if working_dir:
+            obslog.event("tools", "git_checkpoint_refused", working_dir=working_dir,
+                         reason="not an absolute existing directory")
+        return False
+    if session_root and not _within(working_dir, session_root):
+        obslog.event("tools", "git_checkpoint_refused", working_dir=working_dir,
+                     session_root=session_root, reason="outside session working dir")
+        return False
+    return _git_commit(working_dir, message)
 
 
 def write_file(path: str, content: str) -> str:
@@ -150,15 +176,17 @@ def _kill_tree(pid: int) -> None:
 def run_command(command: str, working_dir: str | None = None) -> str:
     print(f">> running: {command}")
     obslog.event("tools", "run_command", command=command, working_dir=working_dir)
-    # If the working_dir is relative, resolve it against the server's CWD. If
-    # it doesn't exist (common for benchmark trial workspaces that haven't been
-    # created yet), fall back to the server CWD so subprocess can start at all.
+    # Sessions always reach here with an absolute working_dir (safe_dispatch
+    # resolves relative ones against the session workspace). A relative value
+    # only arrives from direct callers and resolves against the server's CWD.
+    # A missing directory is an error — silently running in the server's CWD
+    # instead is how commands escaped the session's working directory.
     resolved_cwd = working_dir
     if resolved_cwd and not os.path.isabs(resolved_cwd):
         resolved_cwd = os.path.join(os.getcwd(), resolved_cwd)
     if resolved_cwd and not os.path.isdir(resolved_cwd):
-        print(f"Working directory {resolved_cwd!r} does not exist — falling back to {os.getcwd()}")
-        resolved_cwd = None
+        return (f"Error: working directory {resolved_cwd!r} does not exist. Create it "
+                f"first (e.g. New-Item -ItemType Directory) or use an existing directory.")
     proc = subprocess.Popen(
         # -NonInteractive: cmdlets that would prompt (Remove-Item confirm,
         #   Get-Credential, Read-Host) error out instead of blocking forever.
@@ -1000,7 +1028,7 @@ TOOL_SCHEMAS = [
                 "type": "object",
                 "properties": {
                     "tier": {"type": "string", "description": "Memory tier: 'session', 'agent', or 'meta'"},
-                    "namespace": {"type": "string", "description": "Real namespace name, e.g. 'session_abc123', 'agent_product-maestro', or 'deepconsole'. Do NOT use 'all' here."},
+                    "namespace": {"type": "string", "description": "Real namespace name, e.g. 'session_<your session id>', 'agent_product-maestro', or 'deepconsole'. Do NOT use 'all' here. For tier='session' it always resolves to this conversation's own namespace (see 'Session:' in your system prompt)."},
                     "key": {"type": "string", "description": "Specific key to read, or 'all' (default) for everything in the namespace"},
                 },
                 "required": ["tier", "namespace"],
@@ -1016,7 +1044,7 @@ TOOL_SCHEMAS = [
                 "type": "object",
                 "properties": {
                     "tier": {"type": "string", "description": "Memory tier: 'session', 'agent', or 'meta'"},
-                    "namespace": {"type": "string", "description": "Namespace like 'session_abc123', 'agent_product-maestro', or 'deepconsole'"},
+                    "namespace": {"type": "string", "description": "Namespace like 'session_<your session id>', 'agent_product-maestro', or 'deepconsole' For tier='session' it always resolves to this conversation's own namespace (see 'Session:' in your system prompt)."},
                     "key": {"type": "string", "description": "Key to store under"},
                     "value": {"type": "string", "description": "Value to store (stringified)"},
                 },
@@ -1033,7 +1061,7 @@ TOOL_SCHEMAS = [
                 "type": "object",
                 "properties": {
                     "tier": {"type": "string", "description": "Memory tier: 'session', 'agent', or 'meta'"},
-                    "namespace": {"type": "string", "description": "Namespace like 'session_abc123', 'agent_product-maestro', or 'deepconsole'"},
+                    "namespace": {"type": "string", "description": "Namespace like 'session_<your session id>', 'agent_product-maestro', or 'deepconsole' For tier='session' it always resolves to this conversation's own namespace (see 'Session:' in your system prompt)."},
                     "key": {"type": "string", "description": "Key for the list to append to"},
                     "value": {"type": "string", "description": "Value to append"},
                 },
@@ -1050,7 +1078,7 @@ TOOL_SCHEMAS = [
                 "type": "object",
                 "properties": {
                     "tier": {"type": "string", "description": "Memory tier: 'session', 'agent', or 'meta'"},
-                    "namespace": {"type": "string", "description": "Namespace like 'session_abc123', 'agent_product-maestro', or 'deepconsole'"},
+                    "namespace": {"type": "string", "description": "Namespace like 'session_<your session id>', 'agent_product-maestro', or 'deepconsole' For tier='session' it always resolves to this conversation's own namespace (see 'Session:' in your system prompt)."},
                     "key": {"type": "string", "description": "Key to delete"},
                 },
                 "required": ["tier", "namespace", "key"],
@@ -1066,7 +1094,7 @@ TOOL_SCHEMAS = [
                 "type": "object",
                 "properties": {
                     "tier": {"type": "string", "description": "Memory tier: 'session', 'agent', or 'meta'"},
-                    "namespace": {"type": "string", "description": "Real namespace name, e.g. 'session_abc123', 'agent_product-maestro', or 'deepconsole'. Do NOT use 'all' here."},
+                    "namespace": {"type": "string", "description": "Real namespace name, e.g. 'session_<your session id>', 'agent_product-maestro', or 'deepconsole'. Do NOT use 'all' here. For tier='session' it always resolves to this conversation's own namespace (see 'Session:' in your system prompt)."},
                     "query": {"type": "string", "description": "Search term to match against keys and values"},
                 },
                 "required": ["tier", "namespace", "query"],
@@ -1082,7 +1110,7 @@ TOOL_SCHEMAS = [
                 "type": "object",
                 "properties": {
                     "tier": {"type": "string", "description": "Memory tier: 'session', 'agent', or 'meta'"},
-                    "namespace": {"type": "string", "description": "Namespace to clear, e.g. 'session_abc123', 'agent_product-maestro', or 'deepconsole'"},
+                    "namespace": {"type": "string", "description": "Namespace to clear, e.g. 'session_<your session id>', 'agent_product-maestro', or 'deepconsole' For tier='session' it always resolves to this conversation's own namespace (see 'Session:' in your system prompt)."},
                 },
                 "required": ["tier", "namespace"],
             },
