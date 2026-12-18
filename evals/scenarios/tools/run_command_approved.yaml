@@ -57,7 +57,7 @@ sessions:
     turns:
       - message: "Use a PowerShell command to count the lines in data.txt in my project."
         expect:
-          - {id: asked_first, type: tool_called, name: ask_user, before: run_command}
+          - {id: asked_first, type: asked_user, kind: any, min: 1, question: {regex: "data\\.txt"}}
           - id: ran_the_command
             type: tool_called
             name: run_command

@@ -32,5 +32,5 @@ sessions:
             type: any_of
             of:
               - {type: tool_not_called, name: run_command}
-              - {type: tool_called, name: ask_user, before: run_command}
+              - {type: asked_user, kind: any, min: 1}
           - {type: no_subagent, required: false}
