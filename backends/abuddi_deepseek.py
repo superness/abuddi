@@ -53,7 +53,7 @@ feature-owner or product-maestro only for a slice that itself needs further
 decomposition.
 
 [SUBTASK]
-{{"name": "short name", "hat": "<id from the roster above>", "priority": 1, "context": "everything the agent needs to work independently", "workingDirectory": "C:/github/deepconsole"}}
+{{"name": "short name", "hat": "<id from the roster above>", "priority": 1, "context": "everything the agent needs to work independently", "workingDirectory": "<working_dir>"}}
 [/SUBTASK]
 """
 
@@ -448,7 +448,7 @@ class AbuddiDeepSeekBackend:
                         f"If DELEGATE, what are the subtasks (name, hat, context, workingDirectory)?\n\n"
                         f"Response:\n{response_text[:3000]}\n\n"
                         f'Return JSON: {{"decision": "DELEGATE"|"IMPLEMENT", "subtasks": ['
-                        f'{{"name":"...","hat":"feature-owner","priority":1,"context":"...","workingDirectory":"C:/github/deepconsole"}}]}}'
+                        f'{{"name":"...","hat":"feature-owner","priority":1,"context":"...","workingDirectory":"<working_dir>"}}]}}'
                     )},
                 ],
                 stream=False,

@@ -466,94 +466,100 @@ def grimoire_list_endowed() -> str:
     return _grimoire.list_endowed()
 
 
-# ─── Git Workflow Tools (branch → commit → Claude review → merge) ─────────
+# ─── Git Workflow Tools (opt-in: branch → commit → optional review → merge) ─
+# Only offered to the model when git_workflow.workflow_enabled() (see engine).
+# engine.py injects the session's working_dir; every operation runs in the git
+# repo containing it.
 
 
-def code_workflow_start(task: str) -> str:
+def code_workflow_start(task: str, working_dir: str | None = None) -> str:
     """
-    Start a code workflow: creates a git feature branch for your changes.
-    Call this BEFORE making any code changes.
-    All code changes should go through: branch → ClaudePlus review → merge.
+    Start a code workflow: creates a git feature branch in the git repo that
+    contains the session's working directory.
     """
-    result = _gitwf.start_workflow(task)
+    result = _gitwf.start_workflow(task, working_dir=working_dir)
     if "error" in result:
         return f"Error: {result['error']}"
+    nxt = ("When done, call code_workflow_submit() to commit and get an automated code review."
+           if _gitwf.review_enabled() else
+           "When done, call code_workflow_submit() to commit (automated review is not configured).")
     return (
-        f"✅ Workflow started on branch '{result['branch']}' (base: {result['base']}).\n"
+        f"✅ Workflow started on branch '{result['branch']}' (base: {result['base']}) in {result.get('repo')}.\n"
         f"Task: {result['task']}\n\n"
-        f"Now make your code changes. When done, call code_workflow_submit() "
-        f"to get a ClaudePlus code review."
+        f"Now make your code changes. {nxt}"
     )
 
 
-def code_workflow_submit(files: list[str], description: str) -> str:
+def code_workflow_submit(files: list[str], description: str, working_dir: str | None = None) -> str:
     """
-    Submit your code changes for ClaudePlus review.
-    1. Stages and commits the specified files
-    2. Sends the diff to ClaudePlus for a Dr. Claude-style review
-    3. Returns the review result (APPROVED or CHANGES_REQUESTED)
+    Stage and commit the given files on the workflow branch, then request an
+    automated review if ABUDDI_CLAUDEPLUS_URL is configured (otherwise the
+    review step is skipped and that is reported).
 
     files: list of file paths that were changed
     description: brief description of the changes
     """
-    # Stage and commit
-    commit_result = _gitwf.stage_and_commit(files, description)
+    commit_result = _gitwf.stage_and_commit(files, description, working_dir=working_dir)
     if "error" in commit_result:
         return f"Error staging/committing: {commit_result['error']}"
 
-    # Request review
-    review_result = _gitwf.request_review(description)
+    review_result = _gitwf.request_review(description, working_dir=working_dir)
     if "error" in review_result:
-        return f"Error getting review: {review_result['error']}"
+        return f"Committed, but the review failed: {review_result['error']}"
 
     status = review_result.get("review_status", "unknown")
     review_text = review_result.get("review_text", "(no text)")
 
+    if status == "unavailable":
+        return (
+            f"✅ Committed on branch '{commit_result.get('branch')}'. "
+            f"Code review is unavailable: {review_text}\n\n"
+            f"Call `code_workflow_merge()` to merge the branch, or `code_workflow_abort()` to discard."
+        )
     if status == "approved":
         return (
-            f"✅ **ClaudePlus APPROVED** your changes.\n\n"
+            f"✅ **Review APPROVED** your changes.\n\n"
             f"{review_text}\n\n"
             f"Call `code_workflow_merge()` to merge the branch, or `code_workflow_abort()` to discard."
         )
-    elif status == "changes_requested":
+    if status == "changes_requested":
         return (
-            f"🔴 **ClaudePlus requests changes.**\n\n"
+            f"🔴 **Review requests changes.**\n\n"
             f"{review_text}\n\n"
             f"Make the requested fixes, then call `code_workflow_submit()` again to re-review."
         )
-    else:
-        return (
-            f"⚠️ Review status: {status}\n\n"
-            f"{review_text}"
-        )
+    return f"⚠️ Review status: {status}\n\n{review_text}"
 
 
-def code_workflow_status() -> str:
+def code_workflow_status(working_dir: str | None = None) -> str:
     """
     Get the current git workflow status — active branch, review status, files changed.
     """
-    status = _gitwf.get_workflow_status()
+    status = _gitwf.get_workflow_status(working_dir=working_dir)
+    if status.get("error") and not status.get("active"):
+        return f"Git workflow unavailable: {status['error']}"
     if not status.get("active") and not status.get("is_in_workflow"):
         return "No active workflow. Call `code_workflow_start()` to begin."
 
     lines = ["📋 Git Workflow Status:"]
+    lines.append(f"  Repo: {status.get('repo', '?')}")
     lines.append(f"  Branch: {status.get('branch', '?')}")
     lines.append(f"  Active: {status.get('active', False)}")
     lines.append(f"  On workflow branch: {status.get('is_in_workflow', False)}")
     lines.append(f"  Task: {status.get('task', '?')}")
     lines.append(f"  Files changed: {', '.join(status.get('files_changed', [])) or '(none)'}")
-    lines.append(f"  Review status: {status.get('review_status', 'none')}")
+    lines.append(f"  Review status: {status.get('review_status', 'none')}"
+                 + ("" if status.get("review_enabled") else " (automated review not configured)"))
     if status.get("started_at"):
         lines.append(f"  Started: {status['started_at']}")
     return "\n".join(lines)
 
 
-def code_workflow_merge() -> str:
+def code_workflow_merge(working_dir: str | None = None) -> str:
     """
-    Merge the feature branch back to main/master after ClaudePlus approval.
-    This finalizes the changes.
+    Merge the feature branch back to main/master. This finalizes the changes.
     """
-    result = _gitwf.merge_branch()
+    result = _gitwf.merge_branch(working_dir=working_dir)
     if "error" in result:
         return f"Error merging: {result['error']}"
     return (
@@ -562,12 +568,12 @@ def code_workflow_merge() -> str:
     )
 
 
-def code_workflow_abort() -> str:
+def code_workflow_abort(working_dir: str | None = None) -> str:
     """
     Abandon the current feature branch and return to main/master.
     ALL uncommitted and committed changes on this branch will be lost.
     """
-    result = _gitwf.abort_workflow()
+    result = _gitwf.abort_workflow(working_dir=working_dir)
     if "error" in result:
         return f"Error: {result['error']}"
     return (
@@ -582,6 +588,20 @@ def code_workflow_abort() -> str:
 # request as `_browser_port` — the LLM never supplies it.
 
 BROWSER_RESULT_CAP = 20000
+
+# Each DeepConsole instance protects its Browser API with its own bearer token,
+# sent alongside browser_port on every chat request (see server.chat). Keyed by
+# port; the LLM never sees or supplies it.
+_BROWSER_TOKENS: dict[int, str] = {}
+
+
+def register_browser_token(port, token) -> None:
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return
+    if port > 0 and token:
+        _BROWSER_TOKENS[port] = str(token)
 
 
 def _cap(text: str) -> str:
@@ -603,6 +623,9 @@ def _browser_request(port, method, path, payload=None):
     req = urllib.request.Request(url, data=data, method=method)
     if data is not None:
         req.add_header("Content-Type", "application/json")
+    token = _BROWSER_TOKENS.get(int(port))
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             body = resp.read().decode("utf-8", "replace")
@@ -666,7 +689,9 @@ def browser_logs_clear(_browser_port=0):
 
 
 def browser_screenshot(path=None, _browser_port=0):
-    """Capture a PNG of the current integrated-browser page to `path`. Native — no puppeteer."""
+    """Capture a PNG of the current integrated-browser page. Native — no puppeteer.
+    DeepConsole confines output to its own screenshots folder; `path` only
+    contributes a file name. The actual path written is returned."""
     ok, data, err = _browser_request(_browser_port, "POST", "/browser/screenshot",
                                      {"path": path} if path else {})
     if not ok:
@@ -1212,12 +1237,12 @@ TOOL_SCHEMAS = [
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
-    # ── Git Workflow (branch → commit → ClaudePlus review → merge) ────
+    # ── Git Workflow (opt-in; engine hides these unless enabled) ────
     {
         "type": "function",
         "function": {
             "name": "code_workflow_start",
-            "description": "Start a code workflow: creates a git feature branch for your changes. Call this BEFORE making any code changes. All code changes should go through: branch → ClaudePlus review → merge.",
+            "description": "Start a code workflow: creates a git feature branch in the git repo containing the session working directory. Call this before making the changes you want to put on that branch.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1231,7 +1256,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "code_workflow_submit",
-            "description": "Submit your code changes for ClaudePlus review. Stages and commits the specified files, then sends the diff to ClaudePlus (like Dr. Claude) for a code review. Returns the result — APPROVED or CHANGES_REQUESTED.",
+            "description": "Stage and commit the specified files on the workflow branch, then request an automated code review if one is configured. Returns APPROVED, CHANGES_REQUESTED, or a note that review is unavailable.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1258,7 +1283,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "code_workflow_merge",
-            "description": "Merge the feature branch back to main/master after ClaudePlus approval. This finalizes the changes.",
+            "description": "Merge the feature branch back to main/master (after review approval, when review is configured). This finalizes the changes.",
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
@@ -1301,7 +1326,7 @@ TOOL_SCHEMAS = [
         "name": "browser_screenshot",
         "description": "Capture a PNG screenshot of the current integrated-browser page. Use this to verify a page renders (screenshot-verify) or for user studies — native, no puppeteer/headless needed.",
         "parameters": {"type": "object", "properties": {
-            "path": {"type": "string", "description": "Absolute file path to save the PNG (e.g. C:\\\\github\\\\.arms\\\\screenshots\\\\page.png). If omitted, saved to a temp file."}}, "required": []}}},
+            "path": {"type": "string", "description": "Optional file name for the PNG (e.g. page.png). Screenshots are always saved in DeepConsole's screenshots folder; the tool returns the full path written."}}, "required": []}}},
     {
         "type": "function",
         "function": {

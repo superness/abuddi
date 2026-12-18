@@ -4,7 +4,9 @@ import json
 import os
 from datetime import datetime, timezone
 
-KNOWLEDGE_FILE = os.path.join(os.path.dirname(__file__), "knowledge.json")
+from paths import data_path
+
+KNOWLEDGE_FILE = data_path("knowledge.json")
 
 
 def _now() -> str:

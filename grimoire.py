@@ -15,7 +15,9 @@ import os
 import re
 from datetime import datetime, timezone
 
-GRIMOIRE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grimoires")
+from paths import data_path
+
+GRIMOIRE_DIR = data_path("grimoires")
 
 
 def _now() -> str:

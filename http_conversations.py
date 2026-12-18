@@ -6,27 +6,31 @@ Usage:
 """
 
 import json
+import os
 import sys
 import httpx
 
-BASE_URL = "http://localhost:8000"
+BASE_URL = os.environ.get("LOCALLLM_URL", "http://localhost:8000")
+# Bearer token the backend was started with (ABUDDI_AUTH_TOKEN). See server._auth_guard.
+_TOKEN = os.environ.get("LOCALLLM_TOKEN", "")
+HEADERS = {"Authorization": f"Bearer {_TOKEN}"} if _TOKEN else {}
 SEP = "=" * 60
 TIMEOUT = 120
 
 
 def create_session() -> str:
-    r = httpx.post(f"{BASE_URL}/sessions", timeout=10)
+    r = httpx.post(f"{BASE_URL}/sessions", headers=HEADERS, timeout=10)
     r.raise_for_status()
     sid = r.json()["id"]
     return sid
 
 
 def chat(session_id: str, message: str) -> str:
-    """Send a message, stream SSE, return the full_response text."""
+    """Send a message, stream SSE, return the response text."""
     response_text = ""
     current_event = ""
 
-    with httpx.Client(timeout=TIMEOUT) as client:
+    with httpx.Client(timeout=TIMEOUT, headers=HEADERS) as client:
         with client.stream(
             "POST",
             f"{BASE_URL}/sessions/{session_id}/chat",
@@ -50,7 +54,7 @@ def chat(session_id: str, message: str) -> str:
                     elif current_event == "warning":
                         print(f"  [warning] {data['message']}")
                     elif current_event == "done":
-                        response_text = data.get("full_response", "")
+                        response_text = data.get("response", data.get("full_response", ""))
                     elif current_event == "error":
                         response_text = f"[error] {data.get('message', '')}"
 
@@ -129,7 +133,7 @@ def scenario_session_persistence():
     print(f"Assistant: {response}")
 
     # Now fetch history directly from the API
-    r = httpx.get(f"{BASE_URL}/sessions/{sid}/history", timeout=10)
+    r = httpx.get(f"{BASE_URL}/sessions/{sid}/history", headers=HEADERS, timeout=10)
     history = r.json()["history"]
     print(f"\n[API] GET /sessions/{sid}/history -> {len(history)} messages")
     for msg in history:
@@ -147,7 +151,7 @@ def scenario_list_sessions_api():
     s2 = create_session()
     print(f"Created sessions: {s1}, {s2}")
 
-    r = httpx.get(f"{BASE_URL}/sessions", timeout=10)
+    r = httpx.get(f"{BASE_URL}/sessions", headers=HEADERS, timeout=10)
     sessions = r.json()
     ids = [s["id"] for s in sessions]
     print(f"[API] GET /sessions -> {len(sessions)} sessions")

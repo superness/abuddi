@@ -12,7 +12,7 @@ from engine import create_session, chat_session
 SEP = "=" * 60
 
 
-async def await run_scenario(name: str, turns: list[str], session_id: str = None) -> str:
+async def run_scenario(name: str, turns: list[str], session_id: str = None) -> str:
     if session_id is None:
         session = create_session()
         session_id = session["id"]
@@ -30,7 +30,7 @@ async def await run_scenario(name: str, turns: list[str], session_id: str = None
             elif event["event"] == "warning":
                 print(f"[warning] {event['data']['message']}")
             elif event["event"] == "done":
-                response = event["data"]["full_response"]
+                response = event["data"].get("response", event["data"].get("full_response", ""))
         print(f"Assistant: {response}")
     return session_id
 

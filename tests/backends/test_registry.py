@@ -7,10 +7,13 @@ def deepseek_api_key(monkeypatch):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
 
 
-def test_get_backend_ollama():
+def test_get_backend_ollama_not_registered():
+    # backends/ollama.py is deliberately left out of BACKENDS (its `ollama`
+    # dependency is dev-only and the frozen build excludes it), so selecting it
+    # must fail cleanly rather than import a missing package.
     from backends import get_backend
-    backend = get_backend("ollama")
-    assert backend.__class__.__name__ == "OllamaBackend"
+    with pytest.raises(ValueError, match="Unknown backend"):
+        get_backend("ollama")
 
 
 def test_get_backend_deepseek():
@@ -25,10 +28,15 @@ def test_get_backend_unknown_raises():
         get_backend("anthropic")
 
 
-def test_backends_dict_has_both():
+def test_backends_dict_registered_names():
     from backends import BACKENDS
-    assert "ollama" in BACKENDS
-    assert "deepseek" in BACKENDS
+    assert set(BACKENDS) == {"deepseek", "abuddi-deepseek"}
+
+
+def test_get_backend_abuddi_deepseek():
+    from backends import get_backend
+    backend = get_backend("abuddi-deepseek")
+    assert backend.__class__.__name__ == "AbuddiDeepSeekBackend"
 
 
 def test_backends_expose_model():

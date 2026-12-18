@@ -1,0 +1,7 @@
+# Optional components that are NOT part of the backend server or the frozen build.
+-r requirements.txt
+# mcp/server.py - MCP stdio bridge exposing the backend as MCP tools
+mcp>=1.0.0,<2
+httpx-sse>=0.4.0,<1
+# browser_api_server.py - standalone Playwright browser API (also run: playwright install chromium)
+playwright>=1.40.0,<2

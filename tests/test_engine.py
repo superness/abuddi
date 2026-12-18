@@ -31,15 +31,37 @@ def sessions_dir(tmp_path, monkeypatch):
     return tmp_path
 
 
+@pytest.fixture
+def no_llm_title(monkeypatch):
+    """chat_session generates a title after the first exchange; never let a
+    test reach the real DeepSeek title call (DEEPSEEK_API_KEY may be set)."""
+    import session_title
+
+    async def _no_title(first_user, first_assistant):
+        return None
+    monkeypatch.setattr(session_title, "generate_title", _no_title)
+
+
+def _session_file(sessions_dir, session_id, owner="local"):
+    # Sessions are stored per owner as <owner>_<id>.json.
+    return sessions_dir / f"{owner}_{session_id}.json"
+
+
 def test_create_session_writes_file(sessions_dir):
     session = create_session()
     assert "id" in session
-    assert (sessions_dir / f"{session['id']}.json").exists()
+    assert _session_file(sessions_dir, session["id"]).exists()
+
+
+def test_create_session_writes_file_under_owner_prefix(sessions_dir):
+    session = create_session(owner="alice")
+    assert _session_file(sessions_dir, session["id"], owner="alice").exists()
+    assert not _session_file(sessions_dir, session["id"]).exists()
 
 
 def test_create_session_has_system_message(sessions_dir):
     session = create_session()
-    data = json.loads((sessions_dir / f"{session['id']}.json").read_text())
+    data = json.loads(_session_file(sessions_dir, session["id"]).read_text(encoding="utf-8"))
     assert data["history"][0]["role"] == "system"
 
 
@@ -51,14 +73,19 @@ def test_create_session_returns_metadata_not_history(sessions_dir):
 
 
 def test_create_session_stores_backend(sessions_dir):
-    session = create_session(backend="ollama")
-    data = json.loads((sessions_dir / f"{session['id']}.json").read_text())
-    assert data["backend"] == "ollama"
+    session = create_session(backend="abuddi-deepseek")
+    data = json.loads(_session_file(sessions_dir, session["id"]).read_text(encoding="utf-8"))
+    assert data["backend"] == "abuddi-deepseek"
+    assert session["backend"] == "abuddi-deepseek"
 
 
 def test_create_session_unknown_backend_raises(sessions_dir):
     with pytest.raises(ValueError, match="Unknown backend"):
         create_session(backend="nonexistent")
+    # ollama is deliberately not registered (see backends/__init__.py)
+    with pytest.raises(ValueError, match="Unknown backend"):
+        create_session(backend="ollama")
+    assert list(sessions_dir.glob("*.json")) == []  # nothing persisted
 
 
 def test_get_session_loads_from_disk(sessions_dir):
@@ -149,8 +176,9 @@ def test_list_sessions_sorted_by_last_active(sessions_dir):
 
 def test_delete_session_removes_file(sessions_dir):
     session = create_session()
+    assert _session_file(sessions_dir, session["id"]).exists()
     delete_session(session["id"])
-    assert not (sessions_dir / f"{session['id']}.json").exists()
+    assert not _session_file(sessions_dir, session["id"]).exists()
 
 
 def test_delete_session_raises_for_missing(sessions_dir):
@@ -158,13 +186,16 @@ def test_delete_session_raises_for_missing(sessions_dir):
         delete_session("nonexistent")
 
 
-def test_build_system_prompt_contains_cwd():
-    prompt = build_system_prompt()
+def test_build_system_prompt_contains_default_working_dir(monkeypatch):
+    # No working_dir given -> the user's home dir (never a developer checkout).
     import os
-    assert os.getcwd().replace("\\", "/") in prompt
+    monkeypatch.delenv("ABUDDI_DEFAULT_WORKING_DIR", raising=False)
+    prompt = build_system_prompt()
+    assert f"Working directory: {os.path.abspath(os.path.expanduser('~'))}" in prompt
+    assert "C:/github" not in prompt
 
 
-async def test_chat_session_yields_done_event(sessions_dir):
+async def test_chat_session_yields_done_event(sessions_dir, no_llm_title):
     from unittest.mock import MagicMock, patch
 
     session = create_session()
@@ -180,11 +211,14 @@ async def test_chat_session_yields_done_event(sessions_dir):
     with patch("engine.get_backend", return_value=mock_backend):
         events = [e async for e in chat_session(session["id"], "hi")]
 
-    assert events[-1]["event"] == "done"
-    assert events[-1]["data"]["full_response"] == "Hello there!"
+    # The turn ends with "done" (carrying the full response), followed only by
+    # the eager one-time title for the session's first exchange.
+    assert [e["event"] for e in events] == ["token", "done", "summary"]
+    assert events[1]["data"]["response"] == "Hello there!"
+    assert events[2]["data"] == {"text": "hi", "session_id": session["id"]}
 
 
-async def test_chat_session_dispatches_tool_call(sessions_dir):
+async def test_chat_session_dispatches_tool_call(sessions_dir, no_llm_title):
     from unittest.mock import MagicMock, patch
 
     session = create_session()
@@ -215,10 +249,11 @@ async def test_chat_session_dispatches_tool_call(sessions_dir):
     assert tool_events[0]["data"]["name"] == "list_directory"
 
     done_events = [e for e in events if e["event"] == "done"]
-    assert done_events[-1]["data"]["full_response"] == "Done"
+    assert len(done_events) == 1
+    assert done_events[0]["data"]["response"] == "Done"
 
 
-async def test_chat_session_raises_if_no_response_chunk(sessions_dir):
+async def test_chat_session_errors_if_no_response_chunk(sessions_dir, no_llm_title):
     from unittest.mock import MagicMock, patch
 
     session = create_session()
@@ -230,13 +265,17 @@ async def test_chat_session_raises_if_no_response_chunk(sessions_dir):
     mock_backend = MagicMock()
     mock_backend.stream = mock_stream
 
+    # chat_session reports loop failures as an SSE "error" event (and ends the
+    # stream) rather than raising out of the generator.
     with patch("engine.get_backend", return_value=mock_backend):
-        with pytest.raises(RuntimeError, match="response chunk"):
-            async for _ in chat_session(session["id"], "hi"):
-                pass
+        events = [e async for e in chat_session(session["id"], "hi")]
+
+    assert events[-1]["event"] == "error"
+    assert "response chunk" in events[-1]["data"]["message"]
+    assert not any(e["event"] == "done" for e in events)
 
 
-async def test_chat_session_ask_user_path(sessions_dir):
+async def test_chat_session_ask_user_path(sessions_dir, no_llm_title):
     from unittest.mock import MagicMock, patch
     import engine as eng
 
@@ -273,7 +312,8 @@ async def test_chat_session_ask_user_path(sessions_dir):
     assert len(ask_events) == 1
     assert ask_events[0]["data"]["question"] == "Which file?"
     done_events = [e for e in events if e["event"] == "done"]
-    assert done_events[-1]["data"]["full_response"] == "Done!"
+    assert len(done_events) == 1
+    assert done_events[0]["data"]["response"] == "Done!"
 
 
 import inspect
@@ -399,7 +439,12 @@ def test_stream_session_summaries(tmp_path, monkeypatch):
         return [ev async for ev in _eng_t.stream_session_summaries(owner="local")]
     events = asyncio.run(collect())
 
+    # u1: LLM title. u2: LLM failed -> heuristic title from the first user
+    # message is persisted, so it is never re-sent to the LLM on every launch.
+    # t (already titled) and s (no assistant reply yet) are skipped.
     by_id = {e["session_id"]: e["text"] for e in events}
-    assert by_id == {"u1": "Title for alpha"}
+    assert by_id == {"u1": "Title for alpha", "u2": "beta"}
     assert _json_t.loads((tmp_path / "local_u1.json").read_text(encoding="utf-8"))["summary"] == "Title for alpha"
-    assert "summary" not in _json_t.loads((tmp_path / "local_u2.json").read_text(encoding="utf-8"))
+    assert _json_t.loads((tmp_path / "local_u2.json").read_text(encoding="utf-8"))["summary"] == "beta"
+    assert _json_t.loads((tmp_path / "local_t.json").read_text(encoding="utf-8"))["summary"] == "Done"
+    assert "summary" not in _json_t.loads((tmp_path / "local_s.json").read_text(encoding="utf-8"))

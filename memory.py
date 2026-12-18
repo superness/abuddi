@@ -5,7 +5,9 @@ Tiers: session (ephemeral), agent (per-hat), meta (global)
 import json
 import os
 
-MEMORY_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "memory_store")
+from paths import data_path
+
+MEMORY_DIR = data_path("memory_store")
 
 
 def _ns_path(tier: str, namespace: str) -> str:

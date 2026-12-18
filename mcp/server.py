@@ -20,6 +20,10 @@ from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool
 
 LOCALLLM_URL = os.getenv("LOCALLLM_URL", "http://localhost:8000")
+# Bearer token the backend was started with (ABUDDI_AUTH_TOKEN; DeepConsole records it
+# in <userData>/backend.json). Unset only works against an unauthenticated dev backend.
+LOCALLLM_TOKEN = os.getenv("LOCALLLM_TOKEN", "")
+HEADERS = {"Authorization": f"Bearer {LOCALLLM_TOKEN}"} if LOCALLLM_TOKEN else {}
 
 app = Server("localllm-abuddi")
 
@@ -52,7 +56,7 @@ async def _delete_session(client: httpx.AsyncClient, session_id: str) -> None:
 
 
 async def _ask(message: str, backend: str = "deepseek") -> str:
-    async with httpx.AsyncClient(base_url=LOCALLLM_URL, timeout=120) as client:
+    async with httpx.AsyncClient(base_url=LOCALLLM_URL, headers=HEADERS, timeout=120) as client:
         session_id = await _create_session(client, backend)
         try:
             return await _chat_collect(client, session_id, message)
@@ -159,7 +163,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         return [TextContent(type="text", text=result)]
 
     if name == "score_complexity":
-        async with httpx.AsyncClient(base_url=LOCALLLM_URL, timeout=60) as client:
+        async with httpx.AsyncClient(base_url=LOCALLLM_URL, headers=HEADERS, timeout=60) as client:
             r = await client.post("/abuddi/score", json={"message": arguments["task"]})
             r.raise_for_status()
             data = r.json()
@@ -174,7 +178,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         if arguments.get("working_directory"):
             payload["working_directory"] = arguments["working_directory"]
 
-        async with httpx.AsyncClient(base_url=LOCALLLM_URL, timeout=120) as client:
+        async with httpx.AsyncClient(base_url=LOCALLLM_URL, headers=HEADERS, timeout=120) as client:
             r = await client.post("/maestro/dispatch", json=payload)
             r.raise_for_status()
             data = r.json()
@@ -185,7 +189,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         return [TextContent(type="text", text=text)]
 
     if name == "list_agents":
-        async with httpx.AsyncClient(base_url=LOCALLLM_URL, timeout=10) as client:
+        async with httpx.AsyncClient(base_url=LOCALLLM_URL, headers=HEADERS, timeout=10) as client:
             r = await client.get("/agents")
             r.raise_for_status()
             agents = r.json()

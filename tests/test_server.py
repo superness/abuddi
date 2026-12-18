@@ -10,6 +10,10 @@ client = TestClient(app)
 @pytest.fixture(autouse=True)
 def sessions_dir(tmp_path, monkeypatch):
     monkeypatch.setattr("engine.SESSIONS_DIR", str(tmp_path))
+    # Auth is read from ABUDDI_AUTH_TOKEN at import; these tests exercise the
+    # routes in dev (no-token) mode regardless of the ambient environment.
+    # Bearer auth itself is covered by tests/test_auth.py.
+    monkeypatch.setattr("server._AUTH_TOKEN", None)
     return tmp_path
 
 
@@ -72,10 +76,17 @@ def test_chat_session_not_found():
     assert response.status_code == 404
 
 
-def test_create_session_with_backend_ollama():
+def test_create_session_with_backend_ollama_is_rejected():
+    # The ollama backend is deliberately not registered (backends/__init__.py).
     response = client.post("/sessions", json={"backend": "ollama"})
+    assert response.status_code == 422
+    assert client.get("/sessions").json() == []
+
+
+def test_create_session_with_backend_abuddi_deepseek():
+    response = client.post("/sessions", json={"backend": "abuddi-deepseek"})
     assert response.status_code == 200
-    assert response.json()["backend"] == "ollama"
+    assert response.json()["backend"] == "abuddi-deepseek"
 
 
 def test_create_session_with_backend_deepseek(monkeypatch):
@@ -90,17 +101,29 @@ def test_create_session_unknown_backend_returns_422():
     assert response.status_code == 422
 
 
-def test_create_session_default_backend_is_ollama():
-    response = client.post("/sessions", json={})
-    assert response.status_code == 200
-    assert response.json()["backend"] == "ollama"
+def test_create_session_default_backend_is_deepseek():
+    for kwargs in ({"json": {}}, {}):
+        response = client.post("/sessions", **kwargs)
+        assert response.status_code == 200
+        assert response.json()["backend"] == "deepseek"
+
+
+def test_create_session_returns_metadata_not_history():
+    data = client.post("/sessions").json()
+    assert "history" not in data
+    assert client.get(f"/sessions/{data['id']}/history").json()["history"][0]["role"] == "system"
 
 
 def test_chat_returns_sse_stream():
     created = client.post("/sessions").json()
 
-    async def mock_chat_session(session_id, message):
-        yield {"event": "done", "data": {"full_response": "Hello!"}}
+    seen = {}
+
+    async def mock_chat_session(session_id, message, owner="local", browser_port=None):
+        seen.update(session_id=session_id, message=message, owner=owner,
+                    browser_port=browser_port)
+        yield {"event": "token", "data": {"text": "Hello!"}}
+        yield {"event": "done", "data": {"response": "Hello!"}}
 
     with patch("engine.chat_session", side_effect=mock_chat_session):
         response = client.post(
@@ -109,8 +132,10 @@ def test_chat_returns_sse_stream():
         )
     assert response.status_code == 200
     assert "text/event-stream" in response.headers["content-type"]
-    assert "event: done" in response.text
-    assert "Hello!" in response.text
+    assert seen == {"session_id": created["id"], "message": "hello",
+                    "owner": "local", "browser_port": None}
+    assert "event: error" not in response.text
+    assert 'event: done\ndata: {"response": "Hello!"}' in response.text
 
 
 def test_record_learning_route():

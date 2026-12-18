@@ -4,6 +4,27 @@ from unittest.mock import patch
 import context_manager as cm
 
 
+# Production budgets are sized for a ~1M-token model (MAX_CONTEXT_TOKENS
+# default 750k, COMPACT_TARGET_TOKENS 600k). The fixtures below build ~40k-token
+# histories, so shrink both budgets (keeping TARGET < MAX hysteresis) so those
+# histories really are over budget and exercise Stages B/C. safety's copy is
+# patched too because prune_history/_estimate_tokens read it there.
+TEST_MAX_CONTEXT_TOKENS = 30000
+TEST_COMPACT_TARGET_TOKENS = 24000
+
+
+@pytest.fixture(autouse=True)
+def _small_budget_and_isolated_kb(monkeypatch, tmp_path):
+    import safety
+    import knowledge
+    monkeypatch.setattr(safety, "MAX_CONTEXT_TOKENS", TEST_MAX_CONTEXT_TOKENS)
+    monkeypatch.setattr(cm, "MAX_CONTEXT_TOKENS", TEST_MAX_CONTEXT_TOKENS)
+    monkeypatch.setattr(cm, "COMPACT_TARGET_TOKENS", TEST_COMPACT_TARGET_TOKENS)
+    # Stage C writes learnings via knowledge.record_learning; never let a test
+    # touch the real knowledge.json in DATA_DIR.
+    monkeypatch.setattr(knowledge, "KNOWLEDGE_FILE", str(tmp_path / "knowledge.json"))
+
+
 def test_render_summary_message_is_marked():
     msg = cm._render_summary_message("did some work")
     assert msg["role"] == "system"
