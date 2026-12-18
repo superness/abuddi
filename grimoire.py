@@ -200,14 +200,41 @@ def list_grimoires() -> list:
     return result
 
 
+_SEARCH_STOPWORDS = {"a", "an", "the", "and", "or", "of", "for", "to", "in", "on", "our",
+                     "my", "with", "how", "what", "is", "are", "do", "i", "we"}
+
+
+def _stem(word: str) -> str:
+    """Crude plural/verb stemming so 'scripts' finds 'script' and vice versa."""
+    for suffix in ("ing", "es", "s"):
+        if len(word) > len(suffix) + 3 and word.endswith(suffix):
+            return word[: -len(suffix)]
+    return word
+
+
+def _query_terms(query: str) -> list[str]:
+    words = re.findall(r"[a-z0-9]+", (query or "").lower())
+    terms = [_stem(w) for w in words if w not in _SEARCH_STOPWORDS]
+    if not terms:  # a query made only of stopwords: use it as-is
+        terms = [_stem(w) for w in words]
+    return list(dict.fromkeys(terms))
+
+
 def search_grimoires(query: str) -> list:
     """
-    Search across all grimoires by title and chapter content.
+    Search across all grimoires by title, description, tags, chapter titles
+    and chapter content. The query is split into terms (case-insensitive,
+    crudely stemmed, stopwords dropped): a grimoire matches when ALL terms
+    occur somewhere in it — or, if no grimoire has them all, when at least
+    half of them do (best first). So "bash style" finds an "Acme House Style"
+    book with a "Bash scripts" chapter.
     Returns a list of matching grimoires with match context.
     """
     _ensure_dir()
-    q = query.lower()
-    results = []
+    terms = _query_terms(query)
+    if not terms:
+        return []
+    scored = []
     for filename in sorted(os.listdir(GRIMOIRE_DIR)):
         if not filename.endswith(".json"):
             continue
@@ -218,26 +245,38 @@ def search_grimoires(query: str) -> list:
         except Exception:
             continue
 
-        matches = []
-        if q in data.get("title", "").lower():
-            matches.append("title")
-        if q in data.get("description", "").lower():
-            matches.append("description")
+        fields = [("title", data.get("title", "")), ("description", data.get("description", "")),
+                  ("tags", " ".join(map(str, data.get("tags", []))))]
         for ch in data.get("chapters", []):
-            if q in ch.get("title", "").lower():
-                matches.append(f"chapter:{ch['id']}")
-            elif q in ch.get("content", "").lower():
-                matches.append(f"content:{ch['id']}")
+            fields.append((f"chapter:{ch.get('id', '')}", ch.get("title", "")))
+            fields.append((f"content:{ch.get('id', '')}", ch.get("content", "")))
+        fields = [(label, str(text or "").lower()) for label, text in fields]
 
-        if matches:
-            results.append({
+        hit_terms = set()
+        matches = []
+        for label, text in fields:
+            found = [t for t in terms if t in text]
+            if found:
+                hit_terms.update(found)
+                # a chapter heading hit makes its content hit redundant
+                cid = label.split(":", 1)[1] if ":" in label else None
+                if not (label.startswith("content:") and f"chapter:{cid}" in matches):
+                    matches.append(label)
+        if hit_terms:
+            scored.append((len(hit_terms), {
                 "id": data["id"],
                 "title": data.get("title", data["id"]),
                 "matches": matches,
+                "matched_terms": [t for t in terms if t in hit_terms],
                 "endowed": data.get("endowed", False),
-            })
+            }))
 
-    return results
+    full = [r for n, r in scored if n == len(terms)]
+    if full:
+        return full
+    need = max(1, (len(terms) + 1) // 2)
+    partial = sorted(((n, r) for n, r in scored if n >= need), key=lambda x: -x[0])
+    return [r for _, r in partial]
 
 
 def delete_grimoire(grimoire_id: str) -> str:

@@ -604,6 +604,23 @@ class SubAgentDispatch:
                 pass
         return None
 
+    def _approval_context(self, parent_session_id: str | None,
+                          owner: str) -> tuple[str | None, str | None]:
+        """(approval root, command_approval override) for a child of
+        `parent_session_id`. The root is the user-facing session whose stream
+        carries the child's command-approval asks and whose /respond answers
+        them: the parent itself, or — for a nested child — the parent's own
+        root. The child inherits the parent's per-session policy override."""
+        if not parent_session_id:
+            return None, None
+        try:
+            parent = self._engine.get_session(parent_session_id, owner=owner)
+        except Exception:
+            return parent_session_id, None
+        root = (parent.get("approval_session_id") if parent.get("is_subagent")
+                else parent_session_id)
+        return root, parent.get("command_approval")
+
     def _subtask_working_dir(self, subtask: dict, parent_session_id: str | None, owner: str,
                              parent_working_dir: str | None = None) -> str | None:
         """The directory a delegated child works in — always the parent's
@@ -660,6 +677,8 @@ class SubAgentDispatch:
             ),
         )
 
+        approval_root, approval_policy = self._approval_context(parent_session_id, owner)
+
         # Create child session via engine
         session = self._engine.create_session(
             system_prompt=system_prompt,
@@ -669,6 +688,8 @@ class SubAgentDispatch:
             is_subagent=True,
             delegation_depth=depth + 1,
             browser_port=browser_port,
+            approval_session_id=approval_root,
+            command_approval=approval_policy,
         )
         child_session_id = session["id"]
 
@@ -709,6 +730,20 @@ class SubAgentDispatch:
                         tool_calls += 1
                         _emit("tool", session_id=child_session_id,
                               tool=event["data"].get("name", "tool"))
+                    elif ev == "ask":
+                        # A command-approval ask: forward it up so the user-facing
+                        # session re-emits it on its stream (engine.chat_session);
+                        # the child is meanwhile waiting on that session's ask queue.
+                        _emit("ask", **{**(event.get("data") or {}),
+                                        "session_id": child_session_id})
+                    elif (ev == "subagent" and isinstance(event.get("data"), dict)
+                          and event["data"].get("phase") == "ask"):
+                        # ...and from this child's own delegated children.
+                        if progress_queue is not None:
+                            try:
+                                progress_queue.put_nowait(event["data"])
+                            except Exception:
+                                pass
                     elif ev == "error":
                         errors.append(str(event["data"].get("message", "error")))
                     elif ev == "done":

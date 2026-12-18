@@ -103,10 +103,12 @@ def write_file(path: str, content: str) -> str:
             return (
                 f"REFUSED: write_file would shrink {path} from {len(old)} to {len(content)} "
                 f"chars (under {int(_SHRINK_GUARD_RATIO * 100)}% of the original) — this looks "
-                f"like an accidental truncation, not an edit. To ADD content use append_file; to "
-                f"change part of the file use edit_file. A backup was saved to {path}.bak. If you "
-                f"truly intend to replace the entire file, delete it first via run_command, then "
-                f"write_file."
+                f"like an accidental truncation, not an edit, so the file was left unchanged. To "
+                f"ADD content use append_file; to change part of the file use edit_file. If the "
+                f"user really wants the whole file replaced, ask them to confirm with ask_user "
+                f"before doing anything else — do NOT delete, empty or overwrite the file another "
+                f"way (run_command, edit_file of the whole content) to get around this check. "
+                f"A backup was saved to {path}.bak."
             )
     with open(path, "w", encoding="utf-8") as f:
         f.write(content)
@@ -886,7 +888,13 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "run_command",
-            "description": "Run a PowerShell command on the user's PC and return stdout and stderr.",
+            "description": (
+                "Run a PowerShell command on the user's PC and return stdout and stderr. The user "
+                "is automatically shown the exact command and asked to approve it before it runs "
+                "(you don't need to ask first). If they decline, it is not run: do not retry it or "
+                "achieve the same effect another way. Commands that target a drive root, the user "
+                "profile or system folders are refused outright."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
