@@ -9,6 +9,7 @@ import memory as _memory
 import grimoire as _grimoire
 import git_workflow as _gitwf
 import obslog
+from child_env import scrubbed_env
 
 
 # ─── Safety: anti-truncation guard ──────────────────────────────────────────
@@ -28,7 +29,7 @@ def _find_repo(start: str) -> str | None:
     try:
         r = subprocess.run(
             ["git", "-C", base, "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True,
+            capture_output=True, text=True, env=scrubbed_env(),
         )
         return r.stdout.strip() if r.returncode == 0 else None
     except Exception:
@@ -54,12 +55,13 @@ def _git_commit(path: str, message: str) -> bool:
             return False
         if not _find_repo(path):
             return False
+        env = scrubbed_env()
         subprocess.run(["git", "-C", path, "add", "-A", "--", "."],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, env=env)
         subprocess.run(
             ["git", "-C", path, "commit", "-q", "-m", message,
              "--author=DeepSeek AI <ai@deepconsole.local>", "--", "."],
-            capture_output=True, text=True,
+            capture_output=True, text=True, env=env,
         )
         return True
     except Exception:
@@ -201,6 +203,9 @@ def run_command(command: str, working_dir: str | None = None) -> str:
         stdin=subprocess.DEVNULL,
         text=True,
         cwd=resolved_cwd,
+        # Never hand the model the backend's secrets (DEEPSEEK_API_KEY,
+        # ABUDDI_AUTH_TOKEN, ...): see child_env.SECRET_ENV_PATTERNS.
+        env=scrubbed_env(),
     )
     try:
         out, err = proc.communicate(timeout=RUN_COMMAND_TIMEOUT)

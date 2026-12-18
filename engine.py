@@ -10,7 +10,8 @@ from typing import AsyncIterator
 from backends import BACKENDS, get_backend, DEFAULT_MODEL
 from safety import (prune_history, sanitize_history, safe_dispatch, bind_session_memory_namespace,
                     approval_decision, command_approval_policy, parse_approval,
-                    resolve_tool_args, tool_result_text)
+                    resolve_tool_args, tool_result_text, FILE_WRITE_TOOLS,
+                    file_write_decision, describe_file_write)
 import browser_lease
 from tools import TOOL_SCHEMAS
 import obslog
@@ -202,7 +203,9 @@ def build_system_prompt(
         "ask first (don't call ask_user just to confirm a command). If the user declines, the "
         "command is NOT run: do not retry it or achieve the same effect another way (another "
         "command, a file tool or a sub-agent); tell the user and continue without it or ask "
-        "what they would like instead.",
+        "what they would like instead. File writes (write_file/edit_file/append_file) inside the "
+        "working directory need no approval; a write OUTSIDE it is shown to the user for "
+        "approval the same way, and writes to system folders or drive roots are always refused.",
         f"Working directory: {resolve_working_dir(working_dir)}\n"
         "Relative paths in file and command tools resolve against this directory.",
     ]
@@ -729,7 +732,16 @@ def _approval_root(session: dict, session_id: str) -> str | None:
     return session_id
 
 
-def _approval_question(command: str, working_dir: str | None, verdict, subagent: bool) -> str:
+def _approval_question(command: str, working_dir: str | None, verdict, subagent: bool,
+                       file_write: bool = False) -> str:
+    if file_write:
+        who = ("A sub-agent wants to write a file outside its working directory \u2014 allow it?"
+               if subagent else "Write this file outside the session's working directory?")
+        lines = [who, "", command, "", f"Working directory: {working_dir}"]
+        if verdict.risky:
+            lines += ["", "Warning: this " + "; ".join(verdict.reasons) + "."]
+        lines += ["", "Reply yes to write it or no to skip it."]
+        return "\n".join(lines)
     who = "A sub-agent wants to run a command" if subagent else "Run this command?"
     lines = [who + ("" if not subagent else " \u2014 allow it?"), "", command, "",
              f"Working directory: {working_dir}"]
@@ -780,14 +792,44 @@ async def _gate_command(session: dict, session_id: str, args: dict, session_wd: 
     if decision == "run":
         gate.update(run=True)
         return
-    verdict = info
+    async for ev in _ask_approval(session, session_id, root, command, wd, info, gate):
+        yield ev
+
+
+async def _gate_file_write(session: dict, session_id: str, tool_name: str, args: dict,
+                           session_wd: str, gate: dict):
+    """Enforce working-dir confinement for one write_file/edit_file/append_file
+    call (see safety.file_write_decision). Same contract as _gate_command; a
+    write outside the working dir is asked about as a risky command_approval
+    whose `command` describes the write, so existing clients handle it."""
+    file_args = resolve_tool_args(tool_name, args, session_wd)
+    policy = command_approval_policy(session.get("command_approval"))
+    decision, info = file_write_decision(tool_name, file_args, session_wd, policy)
+    if decision == "refuse":
+        gate.update(run=False, message=info)
+        return
+    if decision == "run":
+        gate.update(run=True)
+        return
+    root = _approval_root(session, session_id)
+    async for ev in _ask_approval(session, session_id, root,
+                                  describe_file_write(tool_name, file_args), session_wd, info,
+                                  gate, file_write=True):
+        yield ev
+
+
+async def _ask_approval(session: dict, session_id: str, root: str | None, command: str,
+                        wd: str | None, verdict, gate: dict, file_write: bool = False):
+    """Ask the user (via the approval root's ask queue) whether to run
+    `command` (or perform the file write it describes); fills `gate`."""
+    what = "file NOT written" if file_write else "command NOT run"
     subagent = bool(session.get("is_subagent"))
     q = _ask_queues.get(root) if root else None
     if q is None:
         gate.update(run=False, message=(
-            "Error: command NOT run — it needs the user's approval, but no user is attached to "
+            f"Error: {what} — it needs the user's approval, but no user is attached to "
             "this background session to approve it. Do not try to achieve the same effect another "
-            "way; continue without it and report that it was not run."))
+            "way; continue without it and report that it was not done."))
         return
     lock = _approval_locks.setdefault(root, asyncio.Lock())
     async with lock:
@@ -801,11 +843,13 @@ async def _gate_command(session: dict, session_id: str, args: dict, session_wd: 
             gate.update(run=False, cancelled=True, message="Cancelled: the session was stopped.")
             _cancelled.add(session_id)
             return
-        question = _approval_question(command, wd, verdict, subagent)
+        question = _approval_question(command, wd, verdict, subagent, file_write=file_write)
         payload = {"question": question, "kind": "command_approval", "command": command,
                    "working_dir": wd, "risky": verdict.risky, "reasons": list(verdict.reasons),
                    "options": ["yes", "no"] + ([] if verdict.risky else ["always"]),
                    "session_id": session_id}
+        if file_write:
+            payload["action"] = "file_write"
         obslog.event("orchestrator", "command_approval_ask", session=session_id, root=root,
                      command=command, risky=verdict.risky, subagent=subagent)
         yield {"event": "ask", "data": payload}
@@ -832,10 +876,11 @@ async def _gate_command(session: dict, session_id: str, args: dict, session_wd: 
         why = f"the user did not answer the approval request within {int(APPROVAL_TIMEOUT)}s"
     else:
         why = f"the user declined it (their answer: {str(answer)[:300]!r})"
-    gate.update(run=False, message=(
-        f"Command NOT run — {why}.\nCommand: {command}\n"
-        "Do not retry it, and do not try to achieve the same effect another way (a different "
-        "command, a file tool, or a sub-agent). Tell the user it was not run, and continue "
+    head = (f"File NOT written — {why}.\nWrite: {command}\n" if file_write
+            else f"Command NOT run — {why}.\nCommand: {command}\n")
+    gate.update(run=False, declined=True, message=(
+        head + "Do not retry it, and do not try to achieve the same effect another way (a different "
+        "command, a file tool, or a sub-agent). Tell the user it was not done, and continue "
         "without it or ask what they would like instead."))
 
 
@@ -1064,15 +1109,26 @@ async def chat_session(
                                                 "content": busy, "timestamp": _now()})
                                 continue
                         session_wd = resolve_working_dir(session.get("working_dir"))
-                        if name == "run_command" and isinstance(args, dict):
+                        gated = isinstance(args, dict) and (
+                            name == "run_command" or name in FILE_WRITE_TOOLS)
+                        if gated:
                             gate: dict = {}
-                            async for ev in _gate_command(session, session_id, args,
-                                                          session_wd, gate):
+                            gate_events = (
+                                _gate_command(session, session_id, args, session_wd, gate)
+                                if name == "run_command" else
+                                _gate_file_write(session, session_id, name, args,
+                                                 session_wd, gate))
+                            async for ev in gate_events:
                                 yield ev
                             if not gate.get("run"):
-                                result = gate.get("message", "Command not run.")
+                                result = gate.get("message", "Not run.")
+                                # `blocked`: the call was refused or declined —
+                                # the orchestrator uses it to report a child's
+                                # outcome honestly (never as a clean success).
                                 yield {"event": "tool_result",
-                                       "data": {"name": name, "result": result}}
+                                       "data": {"name": name, "result": result,
+                                                "blocked": True,
+                                                "declined": bool(gate.get("declined"))}}
                                 _broadcast(session_id, "tool_result",
                                            {"name": name, "result": result[:200]})
                                 history.append({"role": "tool", "tool_call_id": call_id,

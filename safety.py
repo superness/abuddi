@@ -42,7 +42,11 @@ _BLANKET_KILL_RE = re.compile(
 
 
 def _is_process_kill(command: str) -> bool:
-    """True if the command would kill python/node/uvicorn or the backend servers."""
+    """True if the command would kill python/node/uvicorn or the backend servers.
+
+    Arguments of read-only stages (`git log --grep=kill -- server.py`,
+    `Select-String taskkill`) are data, not actions, and are ignored."""
+    command = _risk_scan_text(_normalize_command(command))
     if not _KILL_VERB_RE.search(command):
         return False
     return bool(_KILL_TARGET_RE.search(command) or _BLANKET_KILL_RE.search(command))
@@ -102,6 +106,12 @@ def safe_dispatch(tool_name: str, args: dict, browser_port: int | None = None,
         refusal = command_refusal(args.get("command", ""), args.get("working_dir"))
         if refusal:
             return refusal
+    if tool_name in FILE_WRITE_TOOLS and isinstance(args, dict):
+        # The engine asks before writes outside the session's working dir;
+        # writes into protected locations are refused for every caller.
+        why = write_hard_block_reason(str(args.get("path") or ""))
+        if why:
+            return _write_refusal(tool_name, str(args.get("path") or ""), why)
 
     try:
         return tool_result_text(TOOLS[tool_name](**args))
@@ -213,6 +223,106 @@ def approval_decision(command: str, working_dir: str | None, policy: str,
     return "ask", verdict
 
 
+# ─── File-write confinement ─────────────────────────────────────────────────
+# write_file / edit_file / append_file inside the session's working_dir run
+# without asking. A write OUTSIDE it goes through the same approval flow as a
+# risky run_command (ask kind=command_approval; refused under policy 'never'
+# or with no user attached). Writes into protected locations — a drive root,
+# a system/program directory, directly into the profile parent or AppData, or
+# onto a protected folder itself — are refused even if approved. Reads are
+# never gated. (Tools that write only to abuddi's own data dir — memory,
+# knowledge, grimoires, agents — are not file-system writes in this sense.)
+FILE_WRITE_TOOLS = ("write_file", "edit_file", "append_file")
+
+
+def _real(p: str) -> str:
+    return os.path.normcase(os.path.realpath(os.path.abspath(p))).rstrip("\\/") or os.sep
+
+
+def path_within(path: str, root: str) -> bool:
+    """True if `path` is `root` or inside it (symlinks/.. resolved)."""
+    p, r = _real(path), _real(root)
+    try:
+        return os.path.commonpath([p, r]) == r
+    except ValueError:  # different drives
+        return False
+
+
+def _system_write_roots() -> set:
+    sysroot = os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows"
+    roots = {sysroot}
+    for var in ("ProgramFiles", "ProgramFiles(x86)", "ProgramData", "ProgramW6432"):
+        if os.environ.get(var):
+            roots.add(os.environ[var])
+    if os.name != "nt":
+        roots.update({"/usr", "/etc", "/bin", "/sbin", "/boot", "/lib", "/var", "/sys", "/proc"})
+    return {_real(r) for r in roots}
+
+
+def write_hard_block_reason(path: str) -> str | None:
+    """Why a file write to `path` is refused even with the user's approval, or None."""
+    if not path:
+        return None
+    p = _real(path)
+    parent = _real(os.path.dirname(p))
+    if re.fullmatch(r"[a-z]:\\?", p) or p in ("", "\\", "/"):
+        return "the target is a drive root"
+    if p in _protected_dirs():
+        return f"the target is a protected folder ({p})"
+    if re.fullmatch(r"[a-z]:\\?", parent) or parent in ("\\", "/"):
+        return f"it writes directly into the drive root ({parent})"
+    home = os.path.expanduser("~")
+    blocked_parents = {_real(os.path.dirname(home)), _real(os.path.join(home, "AppData"))}
+    if parent in blocked_parents:
+        return f"it writes directly into a protected folder ({parent})"
+    for root in _system_write_roots():
+        if p == root or path_within(p, root):
+            return f"it writes into a system directory ({root})"
+    return None
+
+
+def describe_file_write(tool_name: str, args: dict) -> str:
+    """A one-line, human-readable description of a file-write tool call."""
+    path = str(args.get("path") or "")
+    if tool_name == "edit_file":
+        old, new = str(args.get("old_string") or ""), str(args.get("new_string") or "")
+        return f"edit_file {path} (replace {len(old)} chars with {len(new)} chars)"
+    size = len(str(args.get("content") or "").encode("utf-8"))
+    return f"{tool_name} {path} ({size} bytes)"
+
+
+def _write_refusal(tool_name: str, path: str, why: str) -> str:
+    return (f"Error: {tool_name} to {path} blocked by safety policy — {why}. This is refused "
+            "even with the user's approval; do not try to write there another way.")
+
+
+def file_write_decision(tool_name: str, args: dict, working_dir: str | None, policy: str
+                        ) -> tuple[str, "CommandVerdict | str | None"]:
+    """What to do with a file-write tool call (args already resolved, i.e.
+    `path` absolute). Like approval_decision():
+      ("refuse", message) — never write (protected location, or outside the
+                            working dir under policy 'never')
+      ("ask", verdict)    — outside the working dir: ask the user (risky)
+      ("run", None)       — inside the working dir: write without asking"""
+    path = str(args.get("path") or "")
+    if not path:
+        return "run", None  # the tool itself reports the missing path
+    why = write_hard_block_reason(path)
+    if why:
+        return "refuse", _write_refusal(tool_name, path, why)
+    if working_dir and path_within(path, working_dir):
+        return "run", None
+    if policy == "never":
+        return "refuse", (
+            f"Error: {tool_name} refused — {path} is outside the session's working directory "
+            f"({working_dir}) and approval is disabled (ABUDDI_COMMAND_APPROVAL=never), so nobody "
+            "can confirm it. Write inside the working directory instead; do not try to write "
+            "there another way.")
+    v = CommandVerdict()
+    v._add(f"writes a file outside the session's working directory ({working_dir})")
+    return "ask", v
+
+
 _YES_RE = re.compile(r"^\W*(y|yes|yeah|yep|yup|sure|ok|okay|approve[sd]?|allow(ed)?|go( ahead)?|"
                      r"run( it)?|do it|proceed|confirm(ed)?|accept(ed)?|always|fine)\b", re.I)
 _NO_RE = re.compile(r"^\W*(n|no|nope|nah|don'?t|do not|deny|denied|decline[d]?|reject(ed)?|"
@@ -286,7 +396,7 @@ _NON_PATH_PARAMS = {"-filter", "-include", "-exclude", "-credential", "-stream",
                     "-ea", "-warningaction", "-wa", "-depth", "-encoding", "-value", "-inputobject"}
 _RECURSE_FLAGS_RE = re.compile(r"^(-r|-rf|-fr|-rec\w*|/s)$")
 
-_STATEMENT_SPLIT_RE = re.compile(r"\s*(?:;|&&|\|\||\n|\{|\})\s*")
+_STATEMENT_SPLIT_RE = re.compile(r"\s*(?:;|&&|\|\||\n|\{|\}|[$@]\()\s*")
 _TOKEN_RE = re.compile(r'"[^"]*"|\'[^\']*\'|\S+')
 
 _RISK_PATTERNS = [
@@ -328,6 +438,24 @@ _FORMAT_DRIVE_RE = re.compile(r"(^|[\s;&|])format(\.com|\.exe)?\s+(/\w+\s+)*[a-z
 _DISK_WIPE_RE = re.compile(r"\b(format-volume|clear-disk|initialize-disk|remove-partition)\b")
 _REDIRECT_RE = re.compile(r"(?<![>\d])>\s*(?!>)([^\s|;&>]+)")
 _SCRIPT_EXT_RE = re.compile(r"\.(ps1|bat|cmd)$")
+# Verbs that RUN the script named in their arguments (`powershell -File x.ps1`,
+# `cmd /c x.bat`, `Start-Process x.ps1`). A script is only classified by its
+# contents when it is executed — never when it is merely read
+# (`Get-Content x.ps1`, `notepad x.ps1`).
+_SCRIPT_RUNNER_VERBS = {"powershell", "powershell.exe", "pwsh", "pwsh.exe", "cmd", "cmd.exe",
+                        "start-process", "saps", "start", "call", "invoke-item", "ii"}
+# Stages whose arguments are DATA (file names, search patterns, text): their
+# arguments are not scanned for risky verbs, so `Select-String "Stop-Process"`
+# or `git log --grep="rm -rf"` is not mistaken for running those commands.
+_READER_VERBS = {"get-content", "gc", "cat", "type", "select-string", "sls", "findstr",
+                 "measure-object", "measure", "get-filehash", "test-path", "select-object",
+                 "select", "sort-object", "sort", "out-string", "out-host", "write-output",
+                 "echo", "write-host", "notepad", "notepad.exe", "more", "head", "tail",
+                 "less", "wc"}
+_GIT_READONLY_SUBCOMMANDS = {"status", "log", "show", "diff", "cat-file", "rev-parse",
+                             "ls-files", "ls-tree", "blame", "grep", "describe", "shortlog",
+                             "rev-list", "name-rev", "merge-base", "show-ref", "diff-tree",
+                             "count-objects", "for-each-ref", "whatchanged", "version"}
 
 
 def _normalize_command(command: str) -> str:
@@ -414,13 +542,78 @@ def _path_args(tokens: list) -> list:
 
 
 def _script_target(tokens: list, working_dir: str | None) -> str | None:
-    for tok in tokens:
-        raw = _unquote(tok).lstrip("&")
+    """The existing .ps1/.bat/.cmd file this pipeline stage EXECUTES, if any:
+    `.\\x.ps1`, `& x.ps1`, `. .\\x.ps1`, `x.bat`, or a script argument of a
+    runner (`powershell -File x.ps1`, `pwsh x.ps1`, `cmd /c x.bat`,
+    `Start-Process x.ps1`). A script that is only read (`Get-Content x.ps1`)
+    is not returned."""
+    words = [_unquote(t) for t in tokens]
+    i = 0
+    while i < len(words) and words[i] in ("&", "."):
+        i += 1
+    if i >= len(words):
+        return None
+    first = words[i].lstrip("&")
+    if _SCRIPT_EXT_RE.search(first):
+        candidates = [first]
+    elif first in _SCRIPT_RUNNER_VERBS:
+        candidates = [w.lstrip("&") for w in words[i + 1:]]
+    else:
+        return None
+    for raw in candidates:
         if raw and _SCRIPT_EXT_RE.search(raw):
             p = _resolve_target(raw, working_dir)
             if p and os.path.isfile(p):
                 return p
     return None
+
+
+def _stage_is_read_only(words: list) -> bool:
+    """True if a pipeline stage only reads/prints/searches (see _READER_VERBS
+    and _GIT_READONLY_SUBCOMMANDS), so its arguments are data, not actions."""
+    if not words or any(("$(" in w or "@(" in w or w == "&") for w in words):
+        return False
+    verb = words[0].lstrip("&")
+    if verb in _READER_VERBS or verb.startswith("format-"):
+        return True
+    if verb not in ("git", "git.exe"):
+        return False
+    i = 1
+    while i < len(words) and words[i].startswith("-"):
+        opt = words[i]
+        if opt in ("-c", "--git-dir", "--work-tree", "--namespace"):
+            # (the command is lowercased, so -C <dir> and -c <key=value> look
+            # alike; a config override can make git run a program: not read-only)
+            if opt == "-c" and i + 1 < len(words) and "=" in words[i + 1]:
+                return False
+            i += 2
+        elif opt.startswith("--config-env") or opt.startswith("--exec-path"):
+            return False
+        else:
+            i += 1
+    if i >= len(words) or words[i] not in _GIT_READONLY_SUBCOMMANDS:
+        return False
+    # Options that make a "read" command write a file or run a program.
+    return not any(w.startswith(("--output", "-o", "--open-files-in-pager", "--ext-diff",
+                                 "--textconv"))
+                   for w in words[i + 1:])
+
+
+def _split_stages(stmt: str) -> list:
+    return [_TOKEN_RE.findall(s) for s in re.split(r"\s*\|\s*", stmt)]
+
+
+def _risk_scan_text(text: str) -> str:
+    """`text` with the arguments of read-only stages removed (verbs kept), so
+    pattern checks only see what would actually be executed."""
+    out = []
+    for stmt in _STATEMENT_SPLIT_RE.split(text):
+        stages = []
+        for tokens in _split_stages(stmt):
+            words = [_unquote(t) for t in tokens]
+            stages.append(words[0] if _stage_is_read_only(words) else " ".join(tokens))
+        out.append(" | ".join(stages))
+    return "\n".join(out)
 
 
 def classify_command(command: str, working_dir: str | None = None,
@@ -430,7 +623,7 @@ def classify_command(command: str, working_dir: str | None = None,
     text = _normalize_command(command)
     if not text:
         return v
-    flat = re.sub(r"[\"']", "", text)
+    flat = re.sub(r"[\"']", "", _risk_scan_text(text))
 
     if _FORMAT_DRIVE_RE.search(flat):
         v._add("formats a drive")
@@ -452,20 +645,22 @@ def classify_command(command: str, working_dir: str | None = None,
     for stmt in _STATEMENT_SPLIT_RE.split(text):
         if not stmt.strip():
             continue
-        stages = [_TOKEN_RE.findall(s) for s in re.split(r"\s*\|\s*", stmt)]
+        stages = _split_stages(stmt)
         listed: list = []  # targets of earlier `gci X | ...` stages
         for tokens in stages:
             if not tokens:
                 continue
             words = [_unquote(t) for t in tokens]
+            read_only = _stage_is_read_only(words)
             # Quoted strings may hold a nested command (cmd /c "...",
-            # powershell -Command "...") — classify them too.
-            if _depth < 3:
+            # powershell -Command "...") — classify them too (not the data
+            # arguments of a read-only stage, e.g. Select-String "rm -rf").
+            if _depth < 3 and not read_only:
                 for tok in tokens:
                     if tok[:1] in "\"'" and " " in tok.strip("\"'"):
                         v._merge(classify_command(tok.strip("\"'"), working_dir, _depth + 1))
             # Find the verb position (first word, or after cmd /c, & etc.).
-            for i, w in enumerate(words):
+            for i, w in enumerate([] if read_only else words):
                 if w in _DELETE_VERBS:
                     args = _path_args(tokens[i:])
                     recursive = any(_RECURSE_FLAGS_RE.match(x) for x in words[i + 1:])
