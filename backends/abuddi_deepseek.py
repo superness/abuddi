@@ -57,11 +57,26 @@ decomposition.
 [/SUBTASK]
 """
 
+TRIAGE_WORKING_DIR_NOTE = """
+The session's working directory is: {working_dir}
+Every subtask runs inside this directory. Set "workingDirectory" to this exact
+path, or to an absolute sub-directory of it that already exists. Never use ".",
+a relative path, or a directory outside it. In each "context", say which files
+to create or change (paths relative to the working directory are fine).
+"""
 
-def build_triage_prompt() -> str:
+
+def build_triage_prompt(working_dir: str | None = None) -> str:
     """Build the triage system prompt with the live hat menu injected, so the
-    classifier picks a fit hat per subtask instead of a hardcoded default."""
-    return TRIAGE_PROMPT_TEMPLATE.format(menu=format_agent_menu())
+    classifier picks a fit hat per subtask instead of a hardcoded default.
+    With `working_dir`, the session's real directory is stated so subtasks
+    stop inventing "." (which the orchestrator would resolve anyway)."""
+    prompt = TRIAGE_PROMPT_TEMPLATE.format(menu=format_agent_menu())
+    if working_dir:
+        prompt = prompt.replace('"workingDirectory": "<working_dir>"',
+                                f'"workingDirectory": {json.dumps(working_dir)}')
+        prompt += TRIAGE_WORKING_DIR_NOTE.format(working_dir=working_dir)
+    return prompt
 
 log = logging.getLogger("localllm.backends.abuddi_deepseek")
 
@@ -145,11 +160,13 @@ class AbuddiDeepSeekBackend:
         pro, else flash) and the thinking decision (computed from the score). The
         caller does not pick a model — there is no manual selection.
         """
-        depth = (config or {}).get("delegation_depth", 0)
-        browser_port = (config or {}).get("browser_port")
+        config = config or {}
+        depth = config.get("delegation_depth", 0)
+        browser_port = config.get("browser_port")
+        working_dir = config.get("working_dir")
 
         # Phase 1: triage
-        triage = await self._triage(messages, depth)
+        triage = await self._triage(messages, depth, working_dir=working_dir)
         score = triage["score"]
 
         # Phase 2a: delegate (score >= DELEGATE_THRESHOLD).
@@ -160,7 +177,11 @@ class AbuddiDeepSeekBackend:
         if (triage["decision"] == "DELEGATE"
                 and len(triage["subtasks"]) >= 2
                 and score >= DELEGATE_THRESHOLD):
-            async for ev in self._run_delegation(messages, triage["subtasks"], depth, browser_port):
+            async for ev in self._run_delegation(
+                    messages, triage["subtasks"], depth, browser_port,
+                    parent_session_id=config.get("session_id"),
+                    parent_working_dir=working_dir,
+                    owner=config.get("owner") or "local"):
                 yield ev
             return
 
@@ -171,7 +192,8 @@ class AbuddiDeepSeekBackend:
         async for ev in self._work_pass(messages, tools, work_model, thinking, effort):
             yield ev
 
-    async def _triage(self, messages: list[dict], depth: int = 0) -> dict:
+    async def _triage(self, messages: list[dict], depth: int = 0,
+                      working_dir: str | None = None) -> dict:
         """Phase 1: a cheap flash, non-thinking, tool-free scoring pass.
 
         Returns {"score": int, "decision": "IMPLEMENT"|"DELEGATE",
@@ -181,7 +203,7 @@ class AbuddiDeepSeekBackend:
         """
         from safety import sanitize_history
         convo = sanitize_history([m for m in messages if m.get("role") != "system"])
-        triage_messages = [{"role": "system", "content": build_triage_prompt()}] + convo
+        triage_messages = [{"role": "system", "content": build_triage_prompt(working_dir)}] + convo
         try:
             resp = await self._client.chat.completions.create(
                 model="deepseek-v4-flash",
@@ -314,9 +336,14 @@ class AbuddiDeepSeekBackend:
                "reasoning_content": full_reasoning or None,
                "tool_calls": normalized}
 
-    async def _run_delegation(self, messages, subtasks, depth=0, browser_port=None):
+    async def _run_delegation(self, messages, subtasks, depth=0, browser_port=None,
+                              parent_session_id=None, parent_working_dir=None,
+                              owner="local"):
         """Phase 2a: dispatch sub-agents for the triage-selected subtasks and
-        stream their progress + a synthesis. Mirrors the prior inline path."""
+        stream their progress + a synthesis. Mirrors the prior inline path.
+
+        The parent session id / working_dir / owner come from the engine's
+        request config — children are confined to `parent_working_dir`."""
         yield {"type": "token", "text": "\n\n[ABUDDI] Delegating to sub-agents...\n"}
         try:
             import engine
@@ -337,12 +364,13 @@ class AbuddiDeepSeekBackend:
 
             dispatch_task = asyncio.create_task(
                 orchestrator.dispatch_subtasks(
-                    parent_session_id=self._get_session_id(messages),
+                    parent_session_id=parent_session_id or self._get_session_id(messages),
                     subtasks=subtasks,
-                    parent_owner="local",
+                    parent_owner=owner,
                     progress_queue=queue,
                     depth=depth,
                     browser_port=browser_port,
+                    parent_working_dir=parent_working_dir,
                 )
             )
 
@@ -423,7 +451,8 @@ class AbuddiDeepSeekBackend:
         return None
 
     def _get_session_id(self, messages: list[dict]) -> str:
-        """Extract session ID from messages (stored in system prompt)."""
+        """Fallback only (the engine passes the id in the request config):
+        extract the session id from the system prompt's 'Session: <id>' line."""
         for msg in messages:
             if msg.get("role") == "system":
                 content = msg.get("content", "")
@@ -497,16 +526,30 @@ class AbuddiDeepSeekBackend:
                 parts.append(f"- **Error**: {result['error']}")
 
             if result.get("sub_results"):
-                parts.append(f"- **Sub-delegations**: {len(result['sub_results'])} completed")
+                done = sum(1 for r in result["sub_results"] if r.get("status") == "completed")
+                parts.append(f"- **Sub-delegations**: {done} of {len(result['sub_results'])} completed")
 
-        parts.append("\n\n---\n### Synthesis Complete")
+        successful = sum(1 for r in sub_results if r.get("status") == "completed")
+        failed = len(sub_results) - successful
+        if not sub_results or successful == 0:
+            status = "failed"
+        elif failed:
+            status = "partial"
+        else:
+            status = "success"
+
+        if status == "success":
+            parts.append("\n\n---\n### Synthesis Complete")
+        else:
+            parts.append(f"\n\n---\n### Delegation {'FAILED' if status == 'failed' else 'PARTIALLY FAILED'}"
+                         f": {failed} of {len(sub_results)} subtask(s) did not complete")
         parts.append("\n\nMAESTRO_DECISION: SYNTHESIZED")
 
         synthesis = {
-            "status": "success",
+            "status": status,
             "total_subtasks": len(sub_results),
-            "successful": sum(1 for r in sub_results if r.get("status") == "completed"),
-            "failed": sum(1 for r in sub_results if r.get("status") == "failed"),
+            "successful": successful,
+            "failed": failed,
         }
 
         # Check if any sub-agent also delegated

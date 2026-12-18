@@ -70,16 +70,12 @@ class _FakeEngine:
         return {"id": session_id, "working_dir": self.wd}
 
 
-@pytest.mark.parametrize("given,expected", [
-    (None, "/parent/wd"),
-    ("", "/parent/wd"),
-    ("<working_dir>", "/parent/wd"),
-    ("/explicit", "/explicit"),
-])
-def test_subtask_inherits_parent_working_dir(given, expected):
-    orch = SubAgentDispatch(_FakeEngine("/parent/wd"))
+@pytest.mark.parametrize("given", [None, "", "<working_dir>", "."])
+def test_subtask_inherits_parent_working_dir(given, tmp_path):
+    # (The full confinement rules live in tests/test_subagent_confinement.py.)
+    orch = SubAgentDispatch(_FakeEngine(str(tmp_path)))
     sub = {"name": "x"} if given is None else {"name": "x", "workingDirectory": given}
-    assert orch._subtask_working_dir(sub, "p1", "local") == expected
+    assert orch._subtask_working_dir(sub, "p1", "local") == os.path.realpath(tmp_path)
 
 
 # ── git workflow opt-in ────────────────────────────────────────────────────

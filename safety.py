@@ -1,6 +1,9 @@
+import logging
 import os
 import re
 from tools import TOOLS
+
+log = logging.getLogger("localllm.safety")
 
 # Compaction TRIGGER (not the model's hard limit). 28k was absurdly small and,
 # combined with a giant system prompt, caused whole conversations to be evicted
@@ -86,9 +89,15 @@ def safe_dispatch(tool_name: str, args: dict, browser_port: int | None = None,
     # resolve relative file paths against it. Each arm has its own clone, so this
     # is what keeps parallel PRs collision-free — by default an arm only ever
     # touches its own tree. (Absolute paths still pass through, e.g. to copy .env.)
+    # A relative working_dir (e.g. ".") is resolved against the workspace too —
+    # otherwise the tool would resolve it against the BACKEND PROCESS cwd.
     if workspace:
-        if tool_name == "run_command" and not args.get("working_dir"):
-            args = {**args, "working_dir": workspace}
+        if tool_name in ("run_command", "list_directory"):
+            wd = args.get("working_dir")
+            if not wd:
+                args = {**args, "working_dir": workspace}
+            elif not os.path.isabs(wd):
+                args = {**args, "working_dir": os.path.join(workspace, wd)}
         elif tool_name in ("read_file", "write_file", "edit_file", "append_file"):
             p = args.get("path", "")
             if p and not os.path.isabs(p):
@@ -113,6 +122,30 @@ def safe_dispatch(tool_name: str, args: dict, browser_port: int | None = None,
         return TOOLS[tool_name](**args)
     except Exception as e:
         return f"Error: {e}"
+
+
+_MEMORY_NS_TOOLS = ("memory_get", "memory_set", "memory_append", "memory_delete",
+                    "memory_search", "memory_clear")
+
+
+def bind_session_memory_namespace(tool_name: str, args: dict, session_id: str | None) -> dict:
+    """Pin session-tier memory calls to the CALLING session's namespace.
+
+    The model is told to use `session_<id>` but often omits the namespace or
+    invents one (`session_current`, `session_math`) that is never injected
+    back into its context nor cleaned up on delete. For tier='session' any
+    namespace other than `session_<calling id>` is rewritten to it (logged).
+    Other tiers, and explicit correct namespaces, pass through unchanged."""
+    if (tool_name not in _MEMORY_NS_TOOLS or not session_id or not isinstance(args, dict)
+            or str(args.get("tier", "")).strip().lower() != "session"):
+        return args
+    own = f"session_{session_id}"
+    ns = args.get("namespace")
+    if ns == own:
+        return args
+    if ns:
+        log.info("%s: session namespace %r rewritten to %r", tool_name, ns, own)
+    return {**args, "namespace": own}
 
 
 def sanitize_history(history: list) -> list:

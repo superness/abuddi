@@ -430,6 +430,54 @@ def parse_delegation_markers(response_text: str) -> dict:
     return result
 
 
+# ─── Child working-directory confinement ────────────────────────────────────
+
+def _is_placeholder(value: str) -> bool:
+    """True for template placeholders the model copies verbatim from a prompt
+    example ("<working_dir>", "{working_dir}", "${cwd}", "[dir]")."""
+    v = value.strip()
+    return (len(v) >= 2 and (v[0], v[-1]) in (("<", ">"), ("{", "}"), ("[", "]"))) \
+        or v.startswith("${") or v.startswith("$")
+
+
+def _is_within(path: str, root: str) -> bool:
+    """True if `path` is `root` or lies inside it (case-insensitive on Windows)."""
+    p = os.path.normcase(os.path.realpath(path))
+    r = os.path.normcase(os.path.realpath(root))
+    try:
+        return os.path.commonpath([p, r]) == r
+    except ValueError:  # different drives on Windows
+        return False
+
+
+def resolve_child_working_dir(requested: str | None, parent_working_dir: str) -> str:
+    """Resolve a delegated subtask's `workingDirectory` against its parent's.
+
+    A child may never work outside its parent session's working_dir:
+      - missing / "" / "." / a placeholder ("<working_dir>") -> the parent's dir
+      - a relative path -> resolved against the parent's dir (NOT the backend
+        process cwd)
+      - an absolute path inside the parent's dir -> that path
+      - anything that resolves outside the parent's dir, or does not exist ->
+        clamped to the parent's dir (logged)
+    """
+    parent = os.path.realpath(os.path.abspath(parent_working_dir))
+    req = (requested or "").strip().strip("\"'")
+    if not req or _is_placeholder(req):
+        return parent
+    candidate = req if os.path.isabs(req) else os.path.join(parent, req)
+    candidate = os.path.realpath(os.path.abspath(candidate))
+    if not _is_within(candidate, parent):
+        log.warning("subtask workingDirectory %r is outside the parent session's "
+                    "working dir %r — clamped to the parent's dir", requested, parent)
+        return parent
+    if not os.path.isdir(candidate):
+        log.warning("subtask workingDirectory %r does not exist — using the parent's "
+                    "working dir %r", requested, parent)
+        return parent
+    return candidate
+
+
 # ─── Sub-Agent Dispatch (for creating child sessions) ───────────────────────
 
 class SubAgentDispatch:
@@ -453,13 +501,20 @@ class SubAgentDispatch:
         progress_queue=None,
         depth: int = 0,
         browser_port: int | None = None,
+        parent_working_dir: str | None = None,
     ) -> list[dict]:
         """
         Dispatch subtasks as child sessions, respecting priority and dependencies.
-        
+
+        `parent_working_dir` is the delegating session's working_dir; every child
+        is confined to it (see resolve_child_working_dir). When omitted it is
+        looked up from the parent session.
+
         Returns list of results in subtask order.
         """
         dispatch_id = str(uuid.uuid4())[:8]
+        parent_working_dir = self._parent_working_dir(
+            parent_session_id, parent_owner, parent_working_dir)
 
         # Sort by priority (lower number = higher priority)
         sorted_tasks = sorted(subtasks, key=lambda t: t.get("priority", 99))
@@ -497,6 +552,7 @@ class SubAgentDispatch:
                             progress_queue=progress_queue,
                             depth=depth,
                             browser_port=browser_port,
+                            parent_working_dir=parent_working_dir,
                         )
                         chunk_tasks.append(task_info)
 
@@ -533,21 +589,34 @@ class SubAgentDispatch:
 
             asyncio.create_task(_cleanup())
 
-    def _subtask_working_dir(self, subtask: dict, parent_session_id: str, owner: str) -> str | None:
-        """The directory a delegated child works in.
+    def _parent_working_dir(self, parent_session_id: str | None, owner: str,
+                            parent_working_dir: str | None = None) -> str | None:
+        """The parent session's working_dir: the explicitly passed value, else
+        looked up from the parent's stored session. None if neither is known."""
+        if parent_working_dir:
+            return parent_working_dir
+        if parent_session_id:
+            try:
+                parent = self._engine.get_session(parent_session_id, owner=owner)
+                if parent.get("working_dir"):
+                    return parent["working_dir"]
+            except Exception:
+                pass
+        return None
 
-        Uses the subtask's explicit workingDirectory when it is a real path;
-        a missing value or the prompt placeholder ("<working_dir>") inherits
-        the parent session's working_dir. Returns None only if neither is
-        known, in which case the engine applies its own default."""
-        wd = (subtask.get("workingDirectory") or "").strip()
-        if wd and not (wd.startswith("<") and wd.endswith(">")):
-            return wd
-        try:
-            parent = self._engine.get_session(parent_session_id, owner=owner)
-            return parent.get("working_dir") or None
-        except Exception:
+    def _subtask_working_dir(self, subtask: dict, parent_session_id: str | None, owner: str,
+                             parent_working_dir: str | None = None) -> str | None:
+        """The directory a delegated child works in — always the parent's
+        working_dir or a directory inside it (see resolve_child_working_dir).
+
+        Returns None only if the parent's working_dir is unknown, in which case
+        the engine applies its own default (never the backend process cwd)."""
+        parent_wd = self._parent_working_dir(parent_session_id, owner, parent_working_dir)
+        if not parent_wd:
+            log.warning("subtask %r: parent session %r has no known working_dir — "
+                        "child gets the engine default", subtask.get("name"), parent_session_id)
             return None
+        return resolve_child_working_dir(subtask.get("workingDirectory"), parent_wd)
 
     async def _create_sub_agent_session(
         self,
@@ -558,10 +627,12 @@ class SubAgentDispatch:
         progress_queue=None,
         depth: int = 0,
         browser_port: int | None = None,
+        parent_working_dir: str | None = None,
     ) -> dict:
         """Create a sub-agent session and return its execution future."""
         hat_id = resolve_hat(subtask.get("hat", "sub-ic"))
-        working_dir = self._subtask_working_dir(subtask, parent_session_id, owner)
+        working_dir = self._subtask_working_dir(
+            subtask, parent_session_id, owner, parent_working_dir)
 
         def _emit(phase: str, **extra):
             if progress_queue is None:
@@ -619,6 +690,8 @@ class SubAgentDispatch:
         # Create async task to process this child
         async def _run_child():
             result_text = ""
+            errors: list[str] = []
+            tool_calls = 0
             first_token = True
             try:
                 async for event in self._engine.chat_session(
@@ -633,21 +706,47 @@ class SubAgentDispatch:
                         result_text += text
                         _emit("token", session_id=child_session_id, text=text)
                     elif ev == "tool_call":
+                        tool_calls += 1
                         _emit("tool", session_id=child_session_id,
                               tool=event["data"].get("name", "tool"))
+                    elif ev == "error":
+                        errors.append(str(event["data"].get("message", "error")))
                     elif ev == "done":
                         result_text += event["data"].get("full_response", "")
 
                 # Commit this sub-agent's file work as a recoverable checkpoint
-                # the moment it finishes (in addition to per-write auto-commits).
+                # the moment it finishes. Confined to the child's own working_dir
+                # (which is inside the parent's) — never the backend process cwd.
                 try:
                     import tools as _tools
                     _tools.git_checkpoint(
                         session.get("working_dir"),
                         f"agent({hat_id}): {subtask.get('name', 'subtask')}",
+                        session_root=parent_working_dir or session.get("working_dir"),
                     )
                 except Exception:
                     pass  # checkpointing must never break dispatch
+
+                if errors:
+                    # The child's turn errored (backend failure, stalled stream,
+                    # ...). Report it as failed — never as completed.
+                    _emit("failed", session_id=child_session_id, error=errors[-1])
+                    return {
+                        "name": child_info["name"],
+                        "status": "failed",
+                        "error": "; ".join(errors),
+                        "session_id": child_session_id,
+                        "working_dir": session.get("working_dir"),
+                    }
+                if not result_text.strip() and tool_calls == 0:
+                    _emit("failed", session_id=child_session_id, error="no output")
+                    return {
+                        "name": child_info["name"],
+                        "status": "failed",
+                        "error": "sub-agent produced no output and made no tool calls",
+                        "session_id": child_session_id,
+                        "working_dir": session.get("working_dir"),
+                    }
 
                 parsed = parse_delegation_markers(result_text)
 
@@ -655,19 +754,23 @@ class SubAgentDispatch:
                 # decomposition. A single-subtask "delegation" is treated as complete and
                 # never re-dispatched, so scope strictly shrinks and the tree terminates.
                 if parsed["decision"] == "DELEGATE" and len(parsed["subtasks"]) >= 2:
+                    # (This passed `owner=` — not a parameter of dispatch_subtasks
+                    # — so every nested delegation died with a TypeError.)
                     sub_results = await self.dispatch_subtasks(
                         child_session_id,
                         parsed["subtasks"],
-                        owner=owner,
+                        parent_owner=owner,
                         progress_queue=progress_queue,
                         depth=depth + 1,
                         browser_port=browser_port,
+                        parent_working_dir=session.get("working_dir"),
                     )
                     _emit("done", session_id=child_session_id,
                           result=f"delegated {len(parsed['subtasks'])} subtasks")
+                    sub_failed = any(r.get("status") != "completed" for r in sub_results)
                     return {
                         "name": child_info["name"],
-                        "status": "completed",
+                        "status": "failed" if sub_failed else "completed",
                         "delegation": parsed,
                         "sub_results": sub_results,
                         "session_id": child_session_id,
@@ -677,13 +780,21 @@ class SubAgentDispatch:
                     if isinstance(summary, dict):
                         summary = summary.get("message") or summary.get("status") or str(summary)
                     summary = (str(summary)[:120] if summary else parsed.get("decision", "completed"))
-                    _emit("done", session_id=child_session_id, result=summary)
+                    # A child whose own delegation failed reports it in its
+                    # RESULT block (see _synthesize_results / _run_delegation).
+                    res = parsed.get("result")
+                    child_failed = (isinstance(res, dict)
+                                    and str(res.get("status", "")).lower()
+                                    in ("failed", "partial", "error"))
+                    _emit("failed" if child_failed else "done",
+                          session_id=child_session_id, result=summary)
                     return {
                         "name": child_info["name"],
-                        "status": "completed",
+                        "status": "failed" if child_failed else "completed",
                         "decision": parsed["decision"],
                         "result": parsed["result"],
                         "session_id": child_session_id,
+                        "working_dir": session.get("working_dir"),
                     }
             except Exception as e:
                 _emit("failed", session_id=child_session_id, error=str(e))
