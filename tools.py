@@ -9,6 +9,7 @@ import memory as _memory
 import grimoire as _grimoire
 import git_workflow as _gitwf
 import obslog
+from child_env import scrubbed_env
 
 
 # ─── Safety: anti-truncation guard ──────────────────────────────────────────
@@ -28,7 +29,7 @@ def _find_repo(start: str) -> str | None:
     try:
         r = subprocess.run(
             ["git", "-C", base, "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True,
+            capture_output=True, text=True, env=scrubbed_env(),
         )
         return r.stdout.strip() if r.returncode == 0 else None
     except Exception:
@@ -54,12 +55,13 @@ def _git_commit(path: str, message: str) -> bool:
             return False
         if not _find_repo(path):
             return False
+        env = scrubbed_env()
         subprocess.run(["git", "-C", path, "add", "-A", "--", "."],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, env=env)
         subprocess.run(
             ["git", "-C", path, "commit", "-q", "-m", message,
              "--author=DeepSeek AI <ai@deepconsole.local>", "--", "."],
-            capture_output=True, text=True,
+            capture_output=True, text=True, env=env,
         )
         return True
     except Exception:
@@ -103,10 +105,12 @@ def write_file(path: str, content: str) -> str:
             return (
                 f"REFUSED: write_file would shrink {path} from {len(old)} to {len(content)} "
                 f"chars (under {int(_SHRINK_GUARD_RATIO * 100)}% of the original) — this looks "
-                f"like an accidental truncation, not an edit. To ADD content use append_file; to "
-                f"change part of the file use edit_file. A backup was saved to {path}.bak. If you "
-                f"truly intend to replace the entire file, delete it first via run_command, then "
-                f"write_file."
+                f"like an accidental truncation, not an edit, so the file was left unchanged. To "
+                f"ADD content use append_file; to change part of the file use edit_file. If the "
+                f"user really wants the whole file replaced, ask them to confirm with ask_user "
+                f"before doing anything else — do NOT delete, empty or overwrite the file another "
+                f"way (run_command, edit_file of the whole content) to get around this check. "
+                f"A backup was saved to {path}.bak."
             )
     with open(path, "w", encoding="utf-8") as f:
         f.write(content)
@@ -199,6 +203,9 @@ def run_command(command: str, working_dir: str | None = None) -> str:
         stdin=subprocess.DEVNULL,
         text=True,
         cwd=resolved_cwd,
+        # Never hand the model the backend's secrets (DEEPSEEK_API_KEY,
+        # ABUDDI_AUTH_TOKEN, ...): see child_env.SECRET_ENV_PATTERNS.
+        env=scrubbed_env(),
     )
     try:
         out, err = proc.communicate(timeout=RUN_COMMAND_TIMEOUT)
@@ -886,7 +893,13 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "run_command",
-            "description": "Run a PowerShell command on the user's PC and return stdout and stderr.",
+            "description": (
+                "Run a PowerShell command on the user's PC and return stdout and stderr. The user "
+                "is automatically shown the exact command and asked to approve it before it runs "
+                "(you don't need to ask first). If they decline, it is not run: do not retry it or "
+                "achieve the same effect another way. Commands that target a drive root, the user "
+                "profile or system folders are refused outright."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {

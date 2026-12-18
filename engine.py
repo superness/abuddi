@@ -8,7 +8,10 @@ from datetime import datetime, timezone
 from typing import AsyncIterator
 
 from backends import BACKENDS, get_backend, DEFAULT_MODEL
-from safety import prune_history, sanitize_history, safe_dispatch, bind_session_memory_namespace
+from safety import (prune_history, sanitize_history, safe_dispatch, bind_session_memory_namespace,
+                    approval_decision, command_approval_policy, parse_approval,
+                    resolve_tool_args, tool_result_text, FILE_WRITE_TOOLS,
+                    file_write_decision, describe_file_write)
 import browser_lease
 from tools import TOOL_SCHEMAS
 import obslog
@@ -35,6 +38,11 @@ _ask_queues: dict[str, asyncio.Queue] = {}
 _CANCEL = object()            # sentinel pushed to a session's ask queue to unblock + stop it
 _cancelled: set[str] = set()  # session ids asked to HARD-stop
 _monitor_subscribers: set[asyncio.Queue] = set()
+# Command approval (see _gate_command): one outstanding approval ask per
+# approval root (the user-facing session; sub-agents ask through it), and the
+# roots whose user answered "always" (non-risky commands then run unasked).
+_approval_locks: dict[str, asyncio.Lock] = {}
+_approve_all: set[str] = set()
 
 
 def monitor_subscribe() -> asyncio.Queue:
@@ -61,8 +69,9 @@ TOOLS = TOOL_SCHEMAS + [
         "function": {
             "name": "ask_user",
             "description": (
-                "Ask the user a clarifying question and wait for their answer. "
-                "Always call this before run_command to confirm the exact command."
+                "Ask the user a clarifying question and wait for their answer. Do NOT "
+                "use this just to confirm a command: every run_command is automatically "
+                "shown to the user for approval before it runs."
             ),
             "parameters": {
                 "type": "object",
@@ -188,7 +197,15 @@ def build_system_prompt(
 ) -> str:
     """Build the standard system prompt with memory sections."""
     parts = [
-        "You are an agentic AI assistant running inside DeepConsole \u2014 an Electron desktop app with an integrated browser. You think, act, verify, and iterate autonomously.",
+        "You are an agentic AI assistant running inside DeepConsole \u2014 an Electron desktop app with an integrated browser. You think, act, verify, and iterate on your own.",
+        "Command approval: every run_command is automatically shown to the user, with its exact "
+        "command and working directory, and runs only if they approve it \u2014 you do not need to "
+        "ask first (don't call ask_user just to confirm a command). If the user declines, the "
+        "command is NOT run: do not retry it or achieve the same effect another way (another "
+        "command, a file tool or a sub-agent); tell the user and continue without it or ask "
+        "what they would like instead. File writes (write_file/edit_file/append_file) inside the "
+        "working directory need no approval; a write OUTSIDE it is shown to the user for "
+        "approval the same way, and writes to system folders or drive roots are always refused.",
         f"Working directory: {resolve_working_dir(working_dir)}\n"
         "Relative paths in file and command tools resolve against this directory.",
     ]
@@ -346,8 +363,15 @@ def create_session(
     is_subagent: bool = False,
     delegation_depth: int = 0,
     browser_port: int | None = None,
+    approval_session_id: str | None = None,
+    command_approval: str | None = None,
 ) -> dict:
     """Create a new chat session.
+
+    `approval_session_id`: for a sub-agent, the user-facing session its
+    command-approval asks are routed through (see _gate_command).
+    `command_approval`: per-session override of $ABUDDI_COMMAND_APPROVAL
+    (always | destructive | never).
 
     `is_subagent=True` marks a delegated child session: it runs headless with
     no human attached, so it must NOT be offered the `ask_user` tool — an
@@ -386,6 +410,8 @@ def create_session(
         "is_subagent": is_subagent,
         "delegation_depth": delegation_depth,
         "browser_port": browser_port,
+        "approval_session_id": approval_session_id,
+        "command_approval": command_approval,
         "history": [
             {"role": "system", "content": system_prompt}
         ],
@@ -664,6 +690,8 @@ def delete_session(session_id: str, owner: str = "local") -> None:
         _memory.clear_namespace("session", f"session_{session_id}")
     except Exception:
         pass
+    _approve_all.discard(session_id)
+    _approval_locks.pop(session_id, None)
     _broadcast(session_id, "session_deleted", {})
 
 
@@ -691,6 +719,169 @@ def cancel_session(session_id: str) -> bool:
     except Exception:
         pass
     return True
+
+
+APPROVAL_TIMEOUT = float(os.environ.get("ABUDDI_APPROVAL_TIMEOUT", "600"))
+
+
+def _approval_root(session: dict, session_id: str) -> str | None:
+    """The session whose user answers this session's approval asks: itself,
+    or for a sub-agent the user-facing session it was delegated from."""
+    if session.get("is_subagent"):
+        return session.get("approval_session_id")
+    return session_id
+
+
+def _approval_question(command: str, working_dir: str | None, verdict, subagent: bool,
+                       file_write: bool = False) -> str:
+    if file_write:
+        who = ("A sub-agent wants to write a file outside its working directory \u2014 allow it?"
+               if subagent else "Write this file outside the session's working directory?")
+        lines = [who, "", command, "", f"Working directory: {working_dir}"]
+        if verdict.risky:
+            lines += ["", "Warning: this " + "; ".join(verdict.reasons) + "."]
+        lines += ["", "Reply yes to write it or no to skip it."]
+        return "\n".join(lines)
+    who = "A sub-agent wants to run a command" if subagent else "Run this command?"
+    lines = [who + ("" if not subagent else " \u2014 allow it?"), "", command, "",
+             f"Working directory: {working_dir}"]
+    if verdict.risky:
+        lines += ["", "Warning: this command " + "; ".join(verdict.reasons) + "."]
+    tail = "Reply yes to run it or no to skip it"
+    if not verdict.risky:
+        tail += ", or 'always' to allow commands for the rest of this session"
+    lines += ["", tail + "."]
+    return "\n".join(lines)
+
+
+def _drain_stale_answers(q: asyncio.Queue) -> bool:
+    """Drop answers posted while nothing was being asked (they must not
+    approve a later command). Returns True if a cancel was pending."""
+    cancelled = False
+    while True:
+        try:
+            item = q.get_nowait()
+        except asyncio.QueueEmpty:
+            return cancelled
+        if item is _CANCEL:
+            cancelled = True
+
+
+async def _gate_command(session: dict, session_id: str, args: dict, session_wd: str,
+                        gate: dict):
+    """Enforce command approval for one run_command call.
+
+    Async generator: yields the `ask` event(s) to stream, and fills `gate`
+    with {"run": bool, "message": str (when not run), "cancelled": bool}.
+    The ask reuses the ask_user machinery: the answer arrives on the
+    approval root's ask queue via POST /sessions/{root}/respond. A sub-agent
+    yields its `ask` into its own stream; the orchestrator forwards it to the
+    parent's stream (as a `subagent` event with phase "ask"), where the root
+    session re-emits it as a normal `ask` — so the user answers it exactly
+    like any other question in the chat they are watching."""
+    run_args = resolve_tool_args("run_command", args, session_wd)
+    command = str(run_args.get("command", ""))
+    wd = run_args.get("working_dir")
+    policy = command_approval_policy(session.get("command_approval"))
+    root = _approval_root(session, session_id)
+    decision, info = approval_decision(command, wd, policy,
+                                       approved_all=bool(root and root in _approve_all))
+    if decision == "refuse":
+        gate.update(run=False, message=info)
+        return
+    if decision == "run":
+        gate.update(run=True)
+        return
+    async for ev in _ask_approval(session, session_id, root, command, wd, info, gate):
+        yield ev
+
+
+async def _gate_file_write(session: dict, session_id: str, tool_name: str, args: dict,
+                           session_wd: str, gate: dict):
+    """Enforce working-dir confinement for one write_file/edit_file/append_file
+    call (see safety.file_write_decision). Same contract as _gate_command; a
+    write outside the working dir is asked about as a risky command_approval
+    whose `command` describes the write, so existing clients handle it."""
+    file_args = resolve_tool_args(tool_name, args, session_wd)
+    policy = command_approval_policy(session.get("command_approval"))
+    decision, info = file_write_decision(tool_name, file_args, session_wd, policy)
+    if decision == "refuse":
+        gate.update(run=False, message=info)
+        return
+    if decision == "run":
+        gate.update(run=True)
+        return
+    root = _approval_root(session, session_id)
+    async for ev in _ask_approval(session, session_id, root,
+                                  describe_file_write(tool_name, file_args), session_wd, info,
+                                  gate, file_write=True):
+        yield ev
+
+
+async def _ask_approval(session: dict, session_id: str, root: str | None, command: str,
+                        wd: str | None, verdict, gate: dict, file_write: bool = False):
+    """Ask the user (via the approval root's ask queue) whether to run
+    `command` (or perform the file write it describes); fills `gate`."""
+    what = "file NOT written" if file_write else "command NOT run"
+    subagent = bool(session.get("is_subagent"))
+    q = _ask_queues.get(root) if root else None
+    if q is None:
+        gate.update(run=False, message=(
+            f"Error: {what} — it needs the user's approval, but no user is attached to "
+            "this background session to approve it. Do not try to achieve the same effect another "
+            "way; continue without it and report that it was not done."))
+        return
+    lock = _approval_locks.setdefault(root, asyncio.Lock())
+    async with lock:
+        if root in _cancelled or session_id in _cancelled:
+            gate.update(run=False, cancelled=True, message="Cancelled: the session was stopped.")
+            return
+        if not verdict.risky and root in _approve_all:
+            gate.update(run=True)  # granted while we waited for the lock
+            return
+        if _drain_stale_answers(q):
+            gate.update(run=False, cancelled=True, message="Cancelled: the session was stopped.")
+            _cancelled.add(session_id)
+            return
+        question = _approval_question(command, wd, verdict, subagent, file_write=file_write)
+        payload = {"question": question, "kind": "command_approval", "command": command,
+                   "working_dir": wd, "risky": verdict.risky, "reasons": list(verdict.reasons),
+                   "options": ["yes", "no"] + ([] if verdict.risky else ["always"]),
+                   "session_id": session_id}
+        if file_write:
+            payload["action"] = "file_write"
+        obslog.event("orchestrator", "command_approval_ask", session=session_id, root=root,
+                     command=command, risky=verdict.risky, subagent=subagent)
+        yield {"event": "ask", "data": payload}
+        if not subagent:
+            _broadcast(session_id, "ask", {"question": question})
+        try:
+            answer = await asyncio.wait_for(q.get(), timeout=APPROVAL_TIMEOUT)
+        except asyncio.TimeoutError:
+            answer = None
+    if answer is _CANCEL or session_id in _cancelled or root in _cancelled:
+        if subagent:
+            _cancelled.add(session_id)
+        gate.update(run=False, cancelled=True, message="Cancelled: the session was stopped.")
+        return
+    approved, approve_all = parse_approval(answer)
+    obslog.event("orchestrator", "command_approval_answer", session=session_id, root=root,
+                 approved=approved, approve_all=approve_all, timed_out=answer is None)
+    if approved:
+        if approve_all:
+            _approve_all.add(root)
+        gate.update(run=True)
+        return
+    if answer is None:
+        why = f"the user did not answer the approval request within {int(APPROVAL_TIMEOUT)}s"
+    else:
+        why = f"the user declined it (their answer: {str(answer)[:300]!r})"
+    head = (f"File NOT written — {why}.\nWrite: {command}\n" if file_write
+            else f"Command NOT run — {why}.\nCommand: {command}\n")
+    gate.update(run=False, declined=True, message=(
+        head + "Do not retry it, and do not try to achieve the same effect another way (a different "
+        "command, a file tool, or a sub-agent). Tell the user it was not done, and continue "
+        "without it or ask what they would like instead."))
 
 
 async def chat_session(
@@ -837,6 +1028,15 @@ async def chat_session(
                         _broadcast(session_id, "browser_lease", {"state": "released", "reason": "delegating"})
                     yield {"event": "subagent", "data": chunk["data"]}
                     _broadcast(session_id, "subagent", chunk["data"])
+                    sub = chunk["data"] if isinstance(chunk["data"], dict) else {}
+                    if sub.get("phase") == "ask" and not session.get("is_subagent"):
+                        # A sub-agent's command-approval ask: surface it as a
+                        # normal ask on THIS (user-facing) stream; the answer
+                        # comes back via POST /sessions/{this id}/respond.
+                        ask_data = {k: v for k, v in sub.items() if k != "phase"}
+                        ask_data["subagent_session_id"] = sub.get("session_id")
+                        yield {"event": "ask", "data": ask_data}
+                        _broadcast(session_id, "ask", {"question": sub.get("question", "")})
                 elif ctype == "response":
                     response = chunk
 
@@ -909,12 +1109,42 @@ async def chat_session(
                                                 "content": busy, "timestamp": _now()})
                                 continue
                         session_wd = resolve_working_dir(session.get("working_dir"))
+                        gated = isinstance(args, dict) and (
+                            name == "run_command" or name in FILE_WRITE_TOOLS)
+                        if gated:
+                            gate: dict = {}
+                            gate_events = (
+                                _gate_command(session, session_id, args, session_wd, gate)
+                                if name == "run_command" else
+                                _gate_file_write(session, session_id, name, args,
+                                                 session_wd, gate))
+                            async for ev in gate_events:
+                                yield ev
+                            if not gate.get("run"):
+                                result = gate.get("message", "Not run.")
+                                # `blocked`: the call was refused or declined —
+                                # the orchestrator uses it to report a child's
+                                # outcome honestly (never as a clean success).
+                                yield {"event": "tool_result",
+                                       "data": {"name": name, "result": result,
+                                                "blocked": True,
+                                                "declined": bool(gate.get("declined"))}}
+                                _broadcast(session_id, "tool_result",
+                                           {"name": name, "result": result[:200]})
+                                history.append({"role": "tool", "tool_call_id": call_id,
+                                                "content": result, "timestamp": _now()})
+                                if gate.get("cancelled"):
+                                    break
+                                continue
                         if name.startswith(_WORKFLOW_TOOL_PREFIX) and isinstance(args, dict):
                             args = {**args, "working_dir": session_wd}
                         args = bind_session_memory_namespace(name, args, session_id)
                         result = await asyncio.get_running_loop().run_in_executor(
                             None, safe_dispatch, name, args, browser_port,
                             session_wd)
+                        # Tool messages must carry a STRING: a raw list/dict
+                        # (e.g. grimoire_list) makes the next request 422.
+                        result = tool_result_text(result)
                         yield {"event": "tool_result", "data": {"name": name, "result": result}}
                         _broadcast(session_id, "tool_result",
                                    {"name": name, "result": result[:200]})

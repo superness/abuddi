@@ -520,20 +520,35 @@ class AbuddiDeepSeekBackend:
                     for k, v in r.items():
                         parts.append(f"- **{k}**: {v}")
                 else:
-                    parts.append(f"- Result: {r}")
+                    # Defang protocol markers so a quoted child answer can
+                    # never be re-parsed as this synthesis's own decision /
+                    # subtasks / RESULT (that would re-dispatch work).
+                    text = (str(r).strip().replace("MAESTRO_DECISION", "MAESTRO-DECISION")
+                            .replace("[SUBTASK]", "(SUBTASK)").replace("[/SUBTASK]", "(/SUBTASK)")
+                            .replace("RESULT:", "Result:"))
+                    if len(text) > 1500:
+                        text = text[:1500] + " …[truncated]"
+                    parts.append("- Result:\n  " + text.replace("\n", "\n  "))
+            elif status == "completed":
+                parts.append("- Result: (the sub-agent returned no final text)")
 
             if result.get("error"):
-                parts.append(f"- **Error**: {result['error']}")
+                label = "Reason" if status == "partial" else "Error"
+                parts.append(f"- **{label}**: {result['error']}")
+            for call in result.get("blocked_calls") or []:
+                parts.append(f"- **Not done**: {call}")
 
             if result.get("sub_results"):
                 done = sum(1 for r in result["sub_results"] if r.get("status") == "completed")
                 parts.append(f"- **Sub-delegations**: {done} of {len(result['sub_results'])} completed")
 
         successful = sum(1 for r in sub_results if r.get("status") == "completed")
-        failed = len(sub_results) - successful
-        if not sub_results or successful == 0:
+        partial = sum(1 for r in sub_results if r.get("status") == "partial")
+        failed = len(sub_results) - successful - partial
+        not_done = failed + partial
+        if not sub_results or (successful == 0 and partial == 0):
             status = "failed"
-        elif failed:
+        elif not_done:
             status = "partial"
         else:
             status = "success"
@@ -541,8 +556,11 @@ class AbuddiDeepSeekBackend:
         if status == "success":
             parts.append("\n\n---\n### Synthesis Complete")
         else:
+            detail = ", ".join(x for x in (f"{failed} failed" if failed else "",
+                                           f"{partial} only partly done" if partial else "") if x)
             parts.append(f"\n\n---\n### Delegation {'FAILED' if status == 'failed' else 'PARTIALLY FAILED'}"
-                         f": {failed} of {len(sub_results)} subtask(s) did not complete")
+                         f": {not_done} of {len(sub_results)} subtask(s) did not complete"
+                         + (f" ({detail})" if detail else ""))
         parts.append("\n\nMAESTRO_DECISION: SYNTHESIZED")
 
         synthesis = {
@@ -551,6 +569,8 @@ class AbuddiDeepSeekBackend:
             "successful": successful,
             "failed": failed,
         }
+        if partial:
+            synthesis["partial"] = partial
 
         # Check if any sub-agent also delegated
         sub_delegations = sum(

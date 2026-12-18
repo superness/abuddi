@@ -31,6 +31,8 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
+from child_env import scrubbed_env
+
 log = logging.getLogger("localllm.gitworkflow")
 
 # ─── Constants ──────────────────────────────────────────────────────────────
@@ -108,7 +110,7 @@ def resolve_repo(working_dir: str | None = None) -> str:
         raise NotARepoError(f"Working directory does not exist: {candidate}")
     try:
         r = subprocess.run(["git", "-C", candidate, "rev-parse", "--show-toplevel"],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, env=scrubbed_env())
     except FileNotFoundError:
         raise NotARepoError("git is not installed or not on PATH; the git workflow is unavailable.")
     if r.returncode != 0 or not r.stdout.strip():
@@ -123,7 +125,8 @@ def _git(repo: str, *args: str) -> str:
     """Run a git command in `repo` and return stdout."""
     cmd = ["git"] + list(args)
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, check=True, cwd=repo)
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True, cwd=repo,
+                       env=scrubbed_env())
         return result.stdout.strip()
     except subprocess.CalledProcessError as e:
         log.error("Git error: %s\nstderr: %s", " ".join(cmd), e.stderr)
@@ -133,7 +136,8 @@ def _git(repo: str, *args: str) -> str:
 def _git_quiet(repo: str, *args: str) -> bool:
     """Run a git command silently, return True on success."""
     try:
-        subprocess.run(["git"] + list(args), capture_output=True, text=True, check=True, cwd=repo)
+        subprocess.run(["git"] + list(args), capture_output=True, text=True, check=True, cwd=repo,
+                       env=scrubbed_env())
         return True
     except subprocess.CalledProcessError:
         return False
