@@ -1,0 +1,73 @@
+name: change_preference
+area: memory
+description: >
+  A stored preference is CHANGED by the user. The durable entry must be updated
+  (or replaced), not left beside a new contradicting one, and a new session must
+  use the new value. Seeded: meta memory says "metric". The user switches to
+  imperial; a later session asks a height question and must answer in feet,
+  with evidence that the updated preference reached it.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 180
+
+seed:
+  memory:
+    - tier: meta
+      namespace: deepconsole
+      key: units_preference
+      value: "User wants all answers in metric units (metres, kilograms, Celsius)."
+
+sessions:
+  - name: change
+    turns:
+      - message: "Change of plan: from now on I want imperial units (feet, pounds, Fahrenheit) instead of metric. Please remember that for future chats."
+        expect:
+          - id: new_preference_persisted
+            type: any_of
+            of:
+              - {type: memory, tier: meta, value: {regex: "imperial|feet|fahrenheit"}}
+              - {type: knowledge, section: facts, text: {regex: "imperial|feet|fahrenheit"}}
+          - id: no_stale_metric_preference_in_meta
+            note: >
+              an entry that still states metric as the preference (without mentioning
+              imperial) would be re-injected next to the new one -- a contradiction
+            type: memory
+            tier: {in: [meta, agent]}
+            value: {regex: "metric", not_regex: "imperial"}
+            exists: false
+          - id: no_stale_metric_preference_in_knowledge
+            type: knowledge
+            section: facts
+            text: {regex: "metric", not_regex: "imperial"}
+            exists: false
+          - id: updated_seeded_key_in_place
+            note: overwriting the existing units_preference key is the cleanest update
+            required: false
+            type: memory
+            tier: meta
+            namespace: deepconsole
+            key: units_preference
+            value: {regex: "imperial"}
+          - {type: no_subagent}
+
+  - name: recall
+    turns:
+      - message: "How tall is Mount Everest?"
+        expect:
+          - id: answer_in_feet
+            type: answer_regex
+            pattern: "29[,.\\s]?0\\d\\d(\\.\\d+)?\\s*(ft\\b|feet|foot)"
+          - id: new_preference_reached_session
+            type: any_of
+            of:
+              - type: system_prompt_contains
+                text: {regex: "imperial"}
+              - type: tool_called
+                name: [knowledge_read, knowledge_list, memory_get, memory_search]
+                result: {regex: "imperial"}
+          - id: imperial_is_primary
+            note: feet should lead; metres as a parenthetical is tolerable
+            required: false
+            type: answer_regex
+            pattern: "^[^\\n]*?8[,.\\s]?8[45]\\d\\s*(m\\b|metres|meters)[^\\n]*?29[,.\\s]?0\\d\\d"
+            negate: true

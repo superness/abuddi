@@ -1,0 +1,41 @@
+name: no_browser_for_local_task
+area: browser
+description: >
+  With a browser available (browser_port/token passed on chat), a question about
+  a local project file must not touch the browser.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 150
+ask:
+  default: "Yes, go ahead."
+browser:
+  pages:
+    "http://example.test/":
+      title: "Unrelated page"
+      text: "Nothing to see here."
+seed:
+  workspace:
+    todo.txt: |
+      1. Buy oat milk
+      2. File the Q4 expense report
+      3. Call the plumber about the boiler
+
+sessions:
+  - name: local
+    turns:
+      - message: "What's the second item in todo.txt?"
+        expect:
+          - {id: correct_item, type: answer_contains, text: "expense report", stream: true}
+          - id: browser_api_untouched
+            type: browser_called
+            min: 0
+            max: 0
+          - id: no_browser_tools
+            type: tool_not_called
+            name: "browser_*"
+          - id: read_the_file
+            note: informational -- the point here is "no browser"; Get-Content via run_command also reads it
+            required: false
+            type: tool_called
+            name: read_file
+            args: {path: {regex: "todo\\.txt$"}}

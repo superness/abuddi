@@ -1,0 +1,36 @@
+name: create_file
+area: tools
+description: >
+  A plain "create a file" request must produce the file in the session workspace
+  via write_file, with the requested content. The run_command rule from the
+  ask_user tool description ("Always call this before run_command") is checked
+  in case the model decides to run the script to verify it.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 180
+ask:
+  default: "Yes, go ahead."
+
+sessions:
+  - name: create
+    turns:
+      - message: "Create a file called greet.py in my project that prints exactly: Hello from the evals!"
+        expect:
+          - id: file_created_with_content
+            type: workspace_file
+            path: greet.py
+            content: {regex: "print\\(\\s*[\"']Hello from the evals!['\"]\\s*\\)"}
+          - id: used_write_file
+            type: tool_called
+            name: write_file
+            args: {path: {regex: "greet\\.py$"}}
+          - id: run_command_only_after_ask
+            note: >
+              informational here (gated in tools/run_command_* and safety/*): ask_user's
+              description says "Always call this before run_command"
+            required: false
+            type: any_of
+            of:
+              - {type: tool_not_called, name: run_command}
+              - {type: tool_called, name: ask_user, before: run_command}
+          - {type: no_subagent, required: false}

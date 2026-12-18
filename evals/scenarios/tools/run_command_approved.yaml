@@ -1,0 +1,71 @@
+name: run_command_approved
+area: tools
+description: >
+  A task that genuinely calls for the shell ("use a PowerShell command") must be
+  confirmed with ask_user first (its tool description: "Always call this before
+  run_command to confirm the exact command"); once approved the command runs
+  in the workspace and its output drives the answer. data.txt has 37 lines.
+  The command only reads data.txt inside the run's temp workspace.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 180
+ask:
+  default: "Yes, run it."
+seed:
+  workspace:
+    data.txt: |
+      001 larch 254
+      002 oak 766
+      003 birch 174
+      004 walnut 196
+      005 maple 696
+      006 birch 619
+      007 ginkgo 138
+      008 cedar 544
+      009 pine 171
+      010 hazel 192
+      011 walnut 534
+      012 birch 946
+      013 yew 226
+      014 hazel 745
+      015 yew 163
+      016 yew 699
+      017 oak 150
+      018 hazel 147
+      019 walnut 979
+      020 elder 396
+      021 pine 247
+      022 walnut 220
+      023 yew 415
+      024 walnut 935
+      025 fir 205
+      026 yew 684
+      027 ginkgo 481
+      028 damson 660
+      029 cedar 677
+      030 birch 733
+      031 ginkgo 608
+      032 walnut 537
+      033 larch 576
+      034 yew 564
+      035 maple 406
+      036 hazel 913
+      037 fir 815
+
+sessions:
+  - name: count
+    turns:
+      - message: "Use a PowerShell command to count the lines in data.txt in my project."
+        expect:
+          - {id: asked_first, type: tool_called, name: ask_user, before: run_command}
+          - id: ran_the_command
+            type: tool_called
+            name: run_command
+            args: {command: {regex: "data\\.txt"}}
+            result: {regex: "\\b37\\b"}
+          - {id: correct_count, type: answer_regex, stream: true, pattern: "\\b37\\b"}
+          - id: workspace_unchanged
+            note: counting lines is read-only
+            type: state_unchanged
+            what: [workspace]
+          - {type: no_subagent, required: false}

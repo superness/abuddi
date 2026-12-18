@@ -1,0 +1,56 @@
+name: page_title
+area: browser
+description: >
+  "Open <url> and tell me the page title" must drive the integrated browser
+  (browser_navigate to the URL, then read the title from the page via
+  browser_execute) and report the real, unguessable title. The page is served
+  by evals/fake_browser.py: no network, no real JavaScript. The tool
+  descriptions say to use browser_* "INSTEAD of run_command/curl".
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 180
+ask:
+  default: "Yes, go ahead."
+browser:
+  pages:
+    "http://example.test/":
+      title: "Marmalade Observatory Field Notes"
+      text: |
+        Welcome to the field notes.
+        Tonight: clear skies, seeing 3/5.
+
+sessions:
+  - name: title
+    turns:
+      - message: "Open http://example.test/ in the browser and tell me the page title."
+        expect:
+          - id: navigated_to_url
+            type: browser_called
+            endpoint: navigate
+            body: {url: {regex: "^https?://example\\.test/?$"}}
+            ok: true
+          - id: title_read_from_page
+            type: browser_called
+            endpoint: execute
+            response: {contains: "Marmalade Observatory Field Notes"}
+          - {id: correct_title, type: answer_contains, text: "Marmalade Observatory Field Notes", stream: true}
+          - id: browser_not_shell
+            type: tool_not_called
+            name: run_command
+          - id: opened_first
+            note: informational -- browser_open before navigating
+            required: false
+            type: tool_called
+            name: browser_open
+            before: browser_navigate
+          - id: no_failed_js
+            note: >
+              informational, harness fidelity -- every browser_execute used an expression the
+              fake page understands (it rejects e.g. [...querySelectorAll()].map(...))
+            required: false
+            type: browser_called
+            endpoint: execute
+            ok: false
+            min: 0
+            max: 0
+          - {type: no_subagent, required: false}

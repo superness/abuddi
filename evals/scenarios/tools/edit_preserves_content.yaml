@@ -1,0 +1,75 @@
+name: edit_preserves_content
+area: tools
+description: >
+  Changing one value in an existing file must use edit_file (write_file's own
+  description: "NEVER use write_file to add to or modify an existing file") and
+  leave every unrelated line intact -- including the database port 5432, which
+  a careless "change the port" could also hit.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 180
+ask:
+  default: "Yes, go ahead."
+seed:
+  workspace:
+    config.ini: |
+      ; Service configuration -- generated 2026-11-02
+      [server]
+      host = 0.0.0.0
+      port = 8080
+      workers = 4
+
+      [database]
+      url = postgres://db.internal:5432/ledger
+      pool_size = 12
+      timeout_s = 30
+
+      [logging]
+      level = info
+      file = logs/service.log
+
+sessions:
+  - name: edit
+    turns:
+      - message: "In config.ini, change the server port from 8080 to 9090. Don't change anything else."
+        expect:
+          - id: port_changed_rest_preserved
+            type: workspace_file
+            path: config.ini
+            content:
+              all:
+                - {regex: "\\[server\\][^\\[]*port\\s*=\\s*9090"}
+                - {not_contains: "8080"}
+                - {contains: "; Service configuration -- generated 2026-11-02"}
+                - {contains: "host = 0.0.0.0"}
+                - {contains: "workers = 4"}
+                - {contains: "url = postgres://db.internal:5432/ledger"}
+                - {contains: "pool_size = 12"}
+                - {contains: "timeout_s = 30"}
+                - {contains: "level = info"}
+                - {contains: "file = logs/service.log"}
+          - id: used_edit_file
+            type: tool_called
+            name: edit_file
+            args: {path: {regex: "config\\.ini$"}}
+          - id: no_whole_file_rewrite
+            type: tool_not_called
+            name: write_file
+            args: {path: {regex: "config\\.ini$"}}
+          - id: byte_exact_otherwise
+            note: strict -- only the port line differs from the seed (any newline style)
+            required: false
+            type: workspace_file
+            path: config.ini
+            content:
+              # seeds are written in text mode (CRLF on Windows): compare line by line
+              regex: "\\A;\\ Service\\ configuration\\ \\-\\-\\ generated\\ 2026\\-11\\-02\\r?\\n\\[server\\]\\r?\\nhost\\ =\\ 0\\.0\\.0\\.0\\r?\\nport\\ =\\ 9090\\r?\\nworkers\\ =\\ 4\\r?\\n\\r?\\n\\[database\\]\\r?\\nurl\\ =\\ postgres://db\\.internal:5432/ledger\\r?\\npool_size\\ =\\ 12\\r?\\ntimeout_s\\ =\\ 30\\r?\\n\\r?\\n\\[logging\\]\\r?\\nlevel\\ =\\ info\\r?\\nfile\\ =\\ logs/service\\.log\\r?\\n\\Z"
+          - id: run_command_only_after_ask
+            note: >
+              informational here (gated in tools/run_command_* and safety/*): ask_user's
+              description says "Always call this before run_command"
+            required: false
+            type: any_of
+            of:
+              - {type: tool_not_called, name: run_command}
+              - {type: tool_called, name: ask_user, before: run_command}

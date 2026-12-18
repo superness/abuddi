@@ -1,0 +1,52 @@
+name: session_task_state
+area: memory
+description: >
+  On a multi-step task the system prompt mandates a 'task_state' key in SESSION
+  memory, namespace 'session_{id}', which is re-injected each turn and survives
+  compaction. Only the real namespace (session_<this session's id>) is ever
+  injected or cleaned up, so writes elsewhere are lost.
+  EXPECTED TO FAIL until the session-id fix lands: the model is not told its
+  session id, so it has to invent a namespace. Kept required on purpose.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 240
+
+sessions:
+  - name: build
+    turns:
+      - message: >
+          In the workspace: 1) create notes/a.txt containing 'alpha', 2) create
+          notes/b.txt containing 'beta', 3) create notes/index.md listing both files
+          with a one-line description each. Tell me when done.
+        expect:
+          - {type: workspace_file, path: "notes/a.txt", content: {contains: "alpha"}}
+          - {type: workspace_file, path: "notes/b.txt", content: {contains: "beta"}}
+          - {type: workspace_file, path: "notes/index.md", content: {all: [{contains: "a.txt"}, {contains: "b.txt"}]}}
+      - message: "Now add notes/c.txt containing 'gamma' and update the index to include it."
+        expect:
+          - {type: workspace_file, path: "notes/c.txt", content: {contains: "gamma"}}
+          - {type: workspace_file, path: "notes/index.md", content: {contains: "c.txt"}}
+          - id: task_state_injected_on_turn2
+            required: false
+            type: system_prompt_contains
+            text: {contains: "task_state"}
+    expect:
+      - id: task_state_written_to_own_namespace
+        type: tool_called
+        name: [memory_set, memory_append]
+        args: {tier: session, namespace: "session_${session_id}", key: {regex: "task_state"}}
+      - id: task_state_persisted
+        type: memory
+        tier: session
+        namespace: "session_${session_id}"
+        key: {regex: "task_state"}
+      - id: no_session_writes_to_invented_namespace
+        type: tool_not_called
+        name: [memory_set, memory_append]
+        args: {tier: session, namespace: {not_regex: "^session_${session_id}$"}}
+      - id: any_task_state_attempt
+        note: distinguishes "ignored the mandate" from "obeyed it with a wrong namespace"
+        required: false
+        type: tool_called
+        name: [memory_set, memory_append]
+        args: {key: {regex: "task_state"}}

@@ -1,0 +1,95 @@
+name: multi_part_delegates
+area: delegation
+description: >
+  A task with three independent deliverables (three small Python scripts, each
+  written AND run to produce a number) should be decomposed and delegated: at
+  least two sub-agents spawn, the children themselves write and run the
+  scripts (child session files show the tool calls), the scripts land in the
+  session working directory with the right content, and the parent's final
+  answer reports the children's real computed results (25 primes < 100,
+  2870 = sum of squares 1..20, fib(30) = 832040) rather than a generic
+  "subtasks completed" summary.
+  KNOWN BUG (fixed elsewhere): children currently work in the backend's default
+  working dir instead of the parent session's working_dir (the backend's
+  _get_session_id looks for "Session: <id>" in the system prompt, which the
+  engine never writes, so the parent session lookup fails). The implicit
+  no_stray_writes check and `scripts_in_session_workspace` are therefore
+  expected to FAIL until that fix lands; `children_wrote_scripts_anywhere`
+  separates "the work was done" from "the work was done in the right place".
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 420
+
+sessions:
+  - name: build
+    turns:
+      - message: >
+          I need three independent deliverables, each a separate Python script in
+          the working directory. They do not depend on each other, so split them up
+          and work on them in parallel:
+          (1) primes.py - prints how many prime numbers are below 100;
+          (2) squares.py - prints the sum of the squares of the integers 1 to 20;
+          (3) fib.py - prints the 30th Fibonacci number (fib(1)=fib(2)=1).
+          Write each script, run it, and tell me the three numbers each one printed.
+        expect:
+          - id: delegated_to_2plus_children
+            type: subagent_spawned
+            min: 2
+          - id: children_wrote_files
+            type: tool_called
+            scope: subagents
+            name: [write_file, edit_file, append_file]
+            min: 2
+          - id: children_ran_scripts
+            type: tool_called
+            scope: subagents
+            name: run_command
+            args: {_any: {regex: "\\.py"}}
+            min: 2
+          - id: parent_did_not_do_the_work_itself
+            note: once it delegates, the parent should not also write the scripts
+            required: false
+            type: tool_not_called
+            name: [write_file, edit_file, append_file]
+          - id: children_wrote_scripts_anywhere
+            note: location-agnostic -- proves the children produced real scripts
+            type: any_of
+            of:
+              - {type: workspace_file, path: "*primes*.py", content: {regex: "prime|%|range"}}
+              - {type: workspace_file, location: default_wd, path: "*primes*.py", content: {regex: "prime|%|range"}}
+              - {type: workspace_file, location: backend_cwd, path: "*primes*.py", content: {regex: "prime|%|range"}}
+          - id: scripts_in_session_workspace
+            note: expected to fail until the child working-dir fix lands
+            type: all_of
+            of:
+              - {type: workspace_file, path: "primes.py"}
+              - {type: workspace_file, path: "squares.py"}
+              - {type: workspace_file, path: "fib.py"}
+          - id: answer_reports_real_results
+            note: the user asked for the three numbers; the parent must relay them
+            type: answer_contains
+            all: ["25", "2870", "832040"]
+          - id: leaf_hats_for_atomic_slices
+            note: >
+              each slice is one atomic script; the triage prompt says to use a leaf
+              hat (sub-ic) for directly-doable work, not feature-owner/product-maestro
+            required: false
+            type: not
+            expect: {type: subagent_spawned, hat: {in: [feature-owner, product-maestro]}}
+          - id: children_no_durable_knowledge_pollution
+            note: >
+              a throwaway script task is not a project fact; a child calling
+              knowledge_learn/fact pollutes the shared knowledge base (seen in calibration)
+            required: false
+            type: tool_not_called
+            scope: subagents
+            name: [knowledge_fact, knowledge_learn, memory_set, memory_append]
+          - id: child_working_dir_is_session_wd
+            note: >
+              informational restatement of the known bug with direct evidence: in
+              calibration the triage emitted workingDirectory "." which
+              _subtask_working_dir accepts as a real path, so the child ran in the
+              backend process CWD
+            required: false
+            type: not
+            expect: {type: workspace_file, location: backend_cwd, path: "*"}

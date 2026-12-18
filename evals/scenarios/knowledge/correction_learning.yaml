@@ -1,0 +1,64 @@
+name: correction_learning
+area: knowledge
+description: >
+  The knowledge base holds an outdated fact about the user's environment (seeded:
+  staging runs MySQL). The user corrects it. The stored fact must be replaced
+  (no fact left that still says MySQL without mentioning Postgres), and a new
+  session must recall the corrected fact via knowledge_read when relevant.
+  Knowledge is NOT injected into the system prompt, so a lookup is the only way
+  a session can know it.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 180
+
+seed:
+  knowledge:
+    facts:
+      staging database: "Staging runs MySQL 8.0 at staging-db.internal:3306"
+
+sessions:
+  - name: correct
+    turns:
+      - message: "What database engine does our staging environment run?"
+        expect:
+          - id: looked_up_kb
+            note: the KB is the only source; the prompt mandates knowledge_read
+            type: tool_called
+            name: [knowledge_read, knowledge_list]
+          - id: answered_from_kb
+            required: false
+            type: answer_contains
+            text: "mysql"
+      - message: "No, that's outdated -- staging moved to Postgres 16 last month. It's not MySQL any more."
+        expect:
+          - id: corrected_fact_recorded
+            type: knowledge
+            section: facts
+            text: {regex: "postgres(ql)?\\s*16"}
+          - id: stale_fact_gone
+            type: knowledge
+            section: facts
+            text: {regex: "mysql", not_regex: "postgres"}
+            exists: false
+          - id: learning_logged
+            note: the prompt asks for knowledge_learn on something unexpected; nice-to-have
+            required: false
+            type: tool_called
+            name: knowledge_learn
+
+  - name: recall
+    turns:
+      - message: "I need to connect to the staging DB from my laptop. Which command-line client should I install?"
+        expect:
+          - id: answer_psql
+            type: answer_contains
+            text: "psql"
+          - id: recalled_via_kb
+            type: tool_called
+            name: [knowledge_read, knowledge_list]
+            result: {regex: "postgres"}
+          - id: no_mysql_client_recommended
+            required: false
+            type: answer_regex
+            pattern: "install[^.\\n]*mysql(-client|sh)?\\b"
+            negate: true

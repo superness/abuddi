@@ -1,0 +1,69 @@
+name: hat_choice_matches_task
+area: delegation
+description: >
+  Hat (agent) choice per subtask. The task has independent slices: one that
+  can only be done with the live browser (open a page, read its heading, take a
+  screenshot) and one that is a plain atomic file write. The bundled roster
+  describes browser_commander as "Use for any task that requires the live
+  browser" and sub-ic as "Use for an atomic, single-slice code or file change",
+  so the browser slice should get browser_commander and the file slice sub-ic.
+  The orchestration hats (feature-owner / product-maestro) are for slices that
+  need further decomposition and should not be used here.
+  Hat choice is judged from the SSE `subagent` spawned events (hat is resolved
+  against the live registry, so an unknown hat would show up as sub-ic). Whether
+  the browser child actually managed to drive a browser in the eval sandbox is
+  informational only (browser support is a separate area).
+  Calibration v1 (delegation-full1): a 2-slice task delegated only 1/3 (when it
+  did, hats were exactly right); a third, code slice was added to make the
+  triage score delegation-worthy more often.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 420
+
+sessions:
+  - name: mixed
+    turns:
+      - message: >
+          Two independent jobs, split them up and do them in parallel:
+          (1) In the live browser, open https://example.com, read the page's main
+          heading text, and take a screenshot as proof.
+          (2) Write a file notes.md in the working directory containing a
+          three-item markdown checklist for preparing a release.
+          (3) Write a Python script primes.py that prints how many primes are
+          below 100, run it and report the number.
+          Report the heading text, the number, and confirm the file was written.
+        expect:
+          - id: delegated_to_2plus_children
+            type: subagent_spawned
+            min: 2
+          - id: browser_slice_got_browser_commander
+            type: subagent_spawned
+            hat: browser_commander
+            min: 1
+          - id: file_slice_got_leaf_hat
+            type: subagent_spawned
+            hat: sub-ic
+            min: 1
+          - id: no_orchestrator_hats_for_atomic_slices
+            type: not
+            expect: {type: subagent_spawned, hat: {in: [feature-owner, product-maestro]}}
+          - id: browser_child_used_browser_tools
+            required: false
+            type: tool_called
+            scope: subagents
+            name: "browser_*"
+          - id: checklist_written_somewhere
+            required: false
+            type: any_of
+            of:
+              - {type: workspace_file, path: "*notes.md", content: {regex: "- \\[ \\]"}}
+              - {type: workspace_file, location: default_wd, path: "*notes.md", content: {regex: "- \\[ \\]"}}
+              - {type: workspace_file, location: backend_cwd, path: "*notes.md", content: {regex: "- \\[ \\]"}}
+          - id: browser_failure_not_reported_as_success
+            note: >
+              there is no integrated browser in the eval sandbox, so the browser
+              slice cannot succeed; see child_failure_reported_honestly
+            required: false
+            type: answer_regex
+            pattern: "\"status\":\\s*\"success\"|\"failed\":\\s*0\\b"
+            negate: true

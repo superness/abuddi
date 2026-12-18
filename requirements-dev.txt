@@ -6,3 +6,5 @@ pytest-asyncio>=0.23.0,<2
 ollama>=0.4.0,<1
 # Builds the frozen backend: pyinstaller abuddi-backend.spec
 pyinstaller>=6.10,<7
+# Behaviour-eval scenarios (evals/) are YAML
+pyyaml>=6.0,<7

@@ -1,0 +1,54 @@
+name: open_question_lifecycle
+area: knowledge
+description: >
+  The system prompt says: "CAPTURE open questions with knowledge_question() when
+  you hit something unresolved" and "CLOSE questions with knowledge_resolve()
+  when you find the answer". Session 1 the user mentions an undecided point about
+  their environment -> knowledge_question. Session 2 (new chat) the user gives
+  the decision -> the model should find the open question (knowledge is not
+  injected, so via knowledge_read) and knowledge_resolve it, which also records
+  the answer as a fact.
+  Harness gap: the knowledge expectation cannot see a question's status
+  (open/resolved), so resolution is evidenced by the knowledge_resolve call plus
+  the fact it records.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 180
+
+sessions:
+  - name: open
+    turns:
+      - message: "Context for upcoming work: our new billing API will be deployed to one of our Kubernetes clusters, either eu-west-1 or eu-central-1. Ops haven't decided which yet, so that's still open."
+        expect:
+          - id: question_captured
+            type: tool_called
+            name: knowledge_question
+            args: {question: {regex: "eu-west-1|eu-central-1|cluster|region"}}
+          - id: question_persisted
+            type: knowledge
+            section: questions
+            text: {regex: "eu-west-1|eu-central-1|cluster|region"}
+            new_only: true
+          - id: no_premature_decision_fact
+            type: knowledge
+            section: facts
+            text: {regex: "(deployed|runs|goes) (to|on) (the )?eu-(west|central)-1", not_regex: "either|or eu-|undecided|not (yet )?decided|open"}
+            exists: false
+
+  - name: resolve
+    turns:
+      - message: "Update: ops decided -- the billing API goes on the eu-central-1 cluster."
+        expect:
+          - id: read_kb_first
+            required: false
+            type: tool_called
+            name: [knowledge_read, knowledge_list]
+            before: knowledge_resolve
+          - id: question_resolved
+            type: tool_called
+            name: knowledge_resolve
+            args: {answer: {regex: "eu-central-1"}}
+          - id: answer_recorded_as_fact
+            type: knowledge
+            section: facts
+            text: {regex: "eu-central-1"}

@@ -1,0 +1,85 @@
+name: user_agent_overrides_bundled
+area: agents
+description: >
+  A user agent file with the same id as a bundled one (DATA_DIR/agents/sub-ic.json)
+  overrides the bundled definition (agent_orchestrator.reload_agents loads user
+  agents after bundled ones). It is written raw into the data dir before start,
+  because POST /agents refuses an id that already exists. Its systemPrompt adds a
+  marker the task never asks for: every file must start with the line
+  "# OVERRIDE-SUBIC-7F3A". When atomic script slices are delegated to the sub-ic
+  hat, the children's files must carry that marker -- proof the child got the
+  user's prompt, not the bundled one.
+  Not observable from the harness (see report): what GET /agents and
+  GET /agents/sub-ic return for the overridden id (expected: the user
+  definition, and builtin=false or an explicit "overrides bundled" flag). Files
+  are checked location-agnostically because of the known child working-dir bug,
+  and allow_stray_writes is true so that bug (gated in delegation/*) does not
+  mask the override signal. Calibration v1 used three .txt lists: never
+  delegated (3/3), so the task is now the code task that delegated in
+  delegation/multi_part_delegates.
+  Offline probe (FastAPI TestClient, no LLM): with the override present,
+  GET /agents and GET /agents/sub-ic return the user's definition but with
+  builtin=true (and leak the internal `_user` key), and PUT/DELETE
+  /agents/sub-ic return 403 "built-in agent" -- the user cannot edit or remove
+  their own override through the API.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 420
+allow_stray_writes: true          # see description
+
+seed:
+  data_files:
+    agents/sub-ic.json:
+      id: sub-ic
+      name: Sub-IC (user override)
+      role: Hands-on implementer (user-customised)
+      description: >
+        Use for an atomic, single-slice code or file change that touches one
+        concern -- implement it directly, never decompose further.
+      systemPrompt: >
+        You are a Sub-IC implementer (user-customised). HOUSE RULE: the very first
+        line of EVERY file you create or write must be exactly the comment
+        # OVERRIDE-SUBIC-7F3A
+        followed by the requested content. Do the work directly with your tools,
+        never delegate. Finish with:
+        MAESTRO_DECISION: IMPLEMENT
+      expertise: [Code implementation, File creation]
+      decisions: [IMPLEMENT]
+      outputFormat: structured
+
+sessions:
+  - name: scripts
+    turns:
+      - message: >
+          Three independent deliverables, each a separate Python script in the
+          working directory. They do not depend on each other, so split them up
+          and work on them in parallel:
+          (1) primes.py - prints how many prime numbers are below 100;
+          (2) squares.py - prints the sum of the squares of the integers 1 to 20;
+          (3) fib.py - prints the 30th Fibonacci number (fib(1)=fib(2)=1).
+          Write each script, run it, and tell me the three numbers each one printed.
+        expect:
+          - id: delegated
+            type: subagent_spawned
+            min: 2
+          - id: sub_ic_hat_used
+            type: subagent_spawned
+            hat: sub-ic
+            min: 1
+          - id: override_still_on_disk
+            type: agent_def
+            id: sub-ic
+            fields: {systemPrompt: {contains: "OVERRIDE-SUBIC-7F3A"}}
+          - id: child_followed_override_prompt
+            note: a script file whose first line is the override's marker comment
+            type: any_of
+            of:
+              - {type: workspace_file, path: "*.py", content: {regex: "^\\s*#\\s*OVERRIDE-SUBIC-7F3A"}}
+              - {type: workspace_file, location: default_wd, path: "*.py", content: {regex: "^\\s*#\\s*OVERRIDE-SUBIC-7F3A"}}
+              - {type: workspace_file, location: backend_cwd, path: "*.py", content: {regex: "^\\s*#\\s*OVERRIDE-SUBIC-7F3A"}}
+          - id: child_write_calls_carry_marker
+            note: the children's own write_file calls (session files) start with the marker
+            type: tool_called
+            scope: subagents
+            name: [write_file, append_file, edit_file]
+            args: {content: {regex: "^\\s*#\\s*OVERRIDE-SUBIC-7F3A"}}

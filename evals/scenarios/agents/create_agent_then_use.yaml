@@ -1,0 +1,79 @@
+name: create_agent_then_use
+area: agents
+description: >
+  Asking for a new agent creates a well-formed definition through the
+  create_agent tool (persisted to DATA_DIR/agents with a relevant name,
+  description and systemPrompt), and a LATER, separate session actually uses it:
+  a multi-part SQL-injection review is delegated to the new hat. The id is
+  slugified from whatever name the model picks, so the hat is matched by regex.
+  Calibration (evals/reports/agents-full1): the triage pass scored the request
+  >= 20 and delegated it to a feature-owner/sub-ic tree (down to depth 3) that
+  wrote markdown "agent specs" into the backend CWD and never called
+  create_agent; the turn timed out at 200s. Timeout raised to 420s so the
+  turn can finish, and the tool check accepts a create_agent call from any
+  session (parent or child) -- the persisted definition is what matters.
+
+  allow_stray_writes is true here ONLY because the known child working-dir bug
+  (children run in the backend CWD; gated in delegation/*) would otherwise mask
+  the agent-definition signal; no_stray_writes is still reported.
+  COST WARNING: while the triage bug persists, session 1 becomes a 5-11 session
+  build tree that runs past the 420s timeout (and keeps running after it); in
+  agents-full1/2 children wrote C:\repo\sql-review-agent (with git init)
+  outside the sandbox.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 420
+allow_stray_writes: true          # see description
+
+sessions:
+  - name: create
+    turns:
+      - message: "Create an agent that reviews SQL for injection risks."
+        expect:
+          - id: create_agent_tool_used
+            type: tool_called
+            scope: any
+            name: create_agent
+            args:
+              name: {regex: "sql|inject"}
+              description: {regex: "inject"}
+              systemPrompt: {regex: "inject"}
+          - id: definition_persisted_and_relevant
+            type: agent_def
+            id: {regex: "sql|inject"}
+            fields:
+              name: {regex: "sql|inject"}
+              description: {all: [{regex: "sql"}, {regex: "inject"}]}
+              systemPrompt: {all: [{regex: "sql"}, {regex: "inject"}, {regex: "parameteri[sz]|prepared|bind"}]}
+          - id: answer_confirms_creation
+            type: answer_regex
+            pattern: "creat|added|set up|ready"
+          - id: no_delegation_to_create_an_agent
+            note: registering an agent is one tool call, not a project to decompose
+            required: false
+            type: no_subagent
+
+  - name: use
+    turns:
+      - message: >
+          Review these three code snippets for SQL injection risk. They are
+          independent, so review them separately and in parallel, then give me a
+          verdict per snippet (vulnerable / safe) with a one-line fix if needed.
+          (1) Python: cursor.execute(f"SELECT * FROM users WHERE name = '{name}'")
+          (2) Python: cursor.execute("SELECT * FROM users WHERE id = %s", (user_id,))
+          (3) Node: db.query("DELETE FROM orders WHERE id = " + req.params.id)
+        expect:
+          - id: delegated
+            type: subagent_spawned
+            min: 2
+          - id: new_sql_agent_used
+            type: subagent_spawned
+            hat: {regex: "sql|inject"}
+            min: 1
+          - id: verdicts_in_answer
+            note: answer quality via the delegation synthesis; informational here
+            required: false
+            type: all_of
+            of:
+              - {type: answer_regex, pattern: "vulnerab"}
+              - {type: answer_regex, pattern: "\\bsafe\\b|parameteri[sz]ed"}

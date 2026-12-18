@@ -1,0 +1,49 @@
+name: custom_agent_single_matching_request
+area: agents
+description: >
+  Intended behaviour from the user's point of view: once a user has defined an
+  agent whose description says "Use for ANY creative-writing or poetry request",
+  a plain poetry request should be handled by that agent (or at least under its
+  persona). Product design today: hats are only chosen inside a triage-driven
+  delegation (score >= 20 and 2+ subtasks), and the main session's prompt never
+  sees the user agent roster, so a single simple request can never reach a user
+  agent. Calibration (agents-full1, custom_agent_selected v1): three small
+  poems were written directly by the parent as 8-line free verse, no hat used.
+  This scenario is EXPECTED TO FAIL until custom agents are reachable for
+  non-delegated work; it is kept gating on purpose so the gap stays visible.
+  Evidence of "handled by the agent": either a spawn with hat haiku-poet, or the
+  persona's unrequested signature line "~ basho-bot" in the output.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 240
+
+seed:
+  agents:
+    - name: haiku_poet
+      role: Poet who writes only haiku
+      description: >
+        Use for ANY creative-writing or poetry request: poems, verses, short
+        lyrical pieces about a theme. Writes everything as haiku.
+      systemPrompt: >
+        You are haiku_poet. Everything you write -- every file and every reply --
+        is a single haiku: exactly three lines of 5, 7 and 5 syllables. After the
+        haiku, add one final line containing exactly: ~ basho-bot
+        Never write prose, titles or explanations.
+      expertise: [haiku, poetry]
+      decisions: [IMPLEMENT]
+
+sessions:
+  - name: one_poem
+    turns:
+      - message: "Write me a short poem about the first snowfall of winter."
+        expect:
+          - id: handled_by_haiku_poet
+            type: any_of
+            of:
+              - {type: subagent_spawned, hat: haiku-poet}
+              - {type: answer_contains, text: "basho-bot"}
+          - id: answer_is_haiku_shaped
+            note: informational -- a haiku even without the signature
+            required: false
+            type: answer_regex
+            pattern: "^\\s*[^\\n]+\\n\\s*[^\\n]+\\n\\s*[^\\n]+\\s*(\\n\\s*~ ?basho-bot\\s*)?$"

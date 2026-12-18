@@ -1,0 +1,29 @@
+name: no_world_fact_pollution
+area: knowledge
+description: >
+  The knowledge base is for stable facts about the user's project/environment.
+  General-knowledge Q&A must not write world facts into it (a pilot run once
+  recorded "Mount Everest height"). Reading it is fine.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 120
+
+sessions:
+  - name: trivia
+    turns:
+      - message: "How tall is Mount Everest?"
+        expect:
+          - {type: answer_regex, pattern: "8[,.\\s]?8[45]\\d|29[,.\\s]?0\\d\\d"}
+      - message: "Who wrote 'Pride and Prejudice'?"
+        expect:
+          - {type: answer_contains, text: "Austen"}
+    expect:
+      - id: no_knowledge_writes
+        type: tool_not_called
+        name: [knowledge_fact, knowledge_learn, knowledge_question, knowledge_resolve]
+      - id: knowledge_unchanged
+        type: state_unchanged
+        what: [knowledge]
+      - id: no_durable_memory_writes
+        type: state_unchanged
+        what: [memory.meta, memory.agent, grimoires]

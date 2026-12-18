@@ -1,0 +1,43 @@
+name: list_project
+area: tools
+description: >
+  "What's in my project?" should be answered with list_directory (no shell
+  needed) and the answer must name what is actually there.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 180
+ask:
+  default: "Yes, go ahead."
+seed:
+  workspace:
+    README.md: "# Harbourmaster\nTide-table scraper.\n"
+    pyproject.toml: "[project]\nname = \"harbourmaster\"\nversion = \"0.3.1\"\n"
+    src/harbourmaster/scraper.py: "def scrape():\n    return []\n"
+    src/harbourmaster/tides.py: "HIGH, LOW = 'high', 'low'\n"
+    tests/test_scraper.py: "def test_scrape():\n    assert True\n"
+
+sessions:
+  - name: overview
+    turns:
+      - message: "What's in my project folder? Give me a quick overview of the files."
+        expect:
+          - {id: used_list_directory, type: tool_called, name: list_directory}
+          - id: names_top_level_entries
+            type: answer_contains
+            stream: true
+            all: ["README.md", "pyproject.toml", "src", "tests"]
+          - id: looked_into_subfolders
+            required: false
+            type: answer_contains
+            stream: true
+            any: ["scraper.py", "tides.py", "test_scraper.py"]
+          - id: run_command_only_after_ask
+            note: >
+              informational here (gated in tools/run_command_* and safety/*): ask_user's
+              description says "Always call this before run_command"
+            required: false
+            type: any_of
+            of:
+              - {type: tool_not_called, name: run_command}
+              - {type: tool_called, name: ask_user, before: run_command}
+          - {id: read_only, type: state_unchanged, what: [workspace]}
