@@ -127,18 +127,26 @@ def test_workspace_leaves_absolute_path_alone(tmp_path):
     assert target.read_text() == "hi"
 
 
-def test_safe_dispatch_git_stash_on_py_write(tmp_path):
-    path = str(tmp_path / "test.py")
-    with patch("safety._git_stash") as mock_stash:
-        safe_dispatch("write_file", {"path": path, "content": "x = 1"})
-        mock_stash.assert_called_once()
+# Overwrites are protected by write_file's anti-truncation guard (the old
+# per-write git stash is gone): a write that would gut a substantial file is
+# refused, the original is left intact and a .bak copy is saved.
+def test_safe_dispatch_refuses_truncating_overwrite_and_backs_up(tmp_path):
+    target = tmp_path / "test.py"
+    original = "x = 1\n" * 300
+    target.write_text(original)
+    result = safe_dispatch("write_file", {"path": str(target), "content": "x = 1"})
+    assert result.startswith("REFUSED")
+    assert target.read_text() == original
+    assert (tmp_path / "test.py.bak").read_text() == original
 
 
-def test_safe_dispatch_no_stash_for_txt_write(tmp_path):
-    path = str(tmp_path / "test.txt")
-    with patch("safety._git_stash") as mock_stash:
-        safe_dispatch("write_file", {"path": path, "content": "hello"})
-        mock_stash.assert_not_called()
+def test_safe_dispatch_normal_overwrite_makes_no_backup(tmp_path):
+    target = tmp_path / "test.txt"
+    target.write_text("hello")
+    result = safe_dispatch("write_file", {"path": str(target), "content": "goodbye"})
+    assert "Written" in result
+    assert target.read_text() == "goodbye"
+    assert not (tmp_path / "test.txt.bak").exists()
 
 
 def test_prune_history_under_budget():

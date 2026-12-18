@@ -341,7 +341,14 @@ def create_session(
     no human attached, so it must NOT be offered the `ask_user` tool — an
     `ask_user` call would block forever on an ask queue nobody can answer
     (see `_tools_for_session` and the ask handling in `chat_session`).
+
+    Returns the session's metadata; the history (whose first message is the
+    full system prompt) stays on disk — use get_session() to read it.
+    Raises ValueError for a backend that is not registered in BACKENDS: such a
+    session could never chat (get_backend() would fail on every turn).
     """
+    if backend not in BACKENDS:
+        raise ValueError(f"Unknown backend: {backend!r}. Available: {sorted(BACKENDS)}")
     owner = _safe_owner(owner)
     session_id = uuid.uuid4().hex[:12]
     session_path = os.path.join(SESSIONS_DIR, f"{owner}_{session_id}.json")
@@ -369,7 +376,7 @@ def create_session(
     }
     _write_session(session_path, session)
     _broadcast(session_id, "session_created", {"backend": backend, "owner": owner})
-    return session
+    return {k: v for k, v in session.items() if k != "history"}
 
 
 def _session_last_active(data: dict, path: str) -> str:

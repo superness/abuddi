@@ -8,6 +8,17 @@ async def _drain(gen):
     return [e async for e in gen]
 
 
+@pytest.fixture(autouse=True)
+def _no_llm_title(monkeypatch):
+    # chat_session titles the session after its first exchange; keep these
+    # tests off the real DeepSeek title call (DEEPSEEK_API_KEY may be set).
+    import session_title
+
+    async def _no_title(first_user, first_assistant):
+        return None
+    monkeypatch.setattr(session_title, "generate_title", _no_title)
+
+
 async def test_reasoning_content_persisted_on_final_turn(tmp_path, monkeypatch):
     monkeypatch.setattr(engine, "SESSIONS_DIR", str(tmp_path))
 
@@ -47,8 +58,10 @@ async def test_model_passed_to_backend_as_config(tmp_path, monkeypatch):
 
 async def test_reasoning_content_persisted_on_tool_call_turn(tmp_path, monkeypatch):
     monkeypatch.setattr(engine, "SESSIONS_DIR", str(tmp_path))
+    # Same signature as safety.safe_dispatch (engine passes the session's
+    # working dir as the 4th positional arg).
     monkeypatch.setattr(engine, "safe_dispatch",
-                        lambda name, args, browser_port=None: "tool result")
+                        lambda name, args, browser_port=None, workspace=None: "tool result")
 
     class FakeBackend:
         def __init__(self):

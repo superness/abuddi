@@ -26,7 +26,7 @@ def create_session() -> str:
 
 
 def chat(session_id: str, message: str) -> str:
-    """Send a message, stream SSE, return the full_response text."""
+    """Send a message, stream SSE, return the response text."""
     response_text = ""
     current_event = ""
 
@@ -54,7 +54,7 @@ def chat(session_id: str, message: str) -> str:
                     elif current_event == "warning":
                         print(f"  [warning] {data['message']}")
                     elif current_event == "done":
-                        response_text = data.get("full_response", "")
+                        response_text = data.get("response", data.get("full_response", ""))
                     elif current_event == "error":
                         response_text = f"[error] {data.get('message', '')}"
 
