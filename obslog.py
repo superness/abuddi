@@ -7,8 +7,10 @@ standard logger too. Thread-safe and cheap; failures never break the caller.
 """
 import json, os, time, threading, logging
 
+from paths import data_path
+
 _log = logging.getLogger("obs")
-LOG_DIR = os.environ.get("OBS_LOG_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+LOG_DIR = os.environ.get("OBS_LOG_DIR") or data_path("logs")
 try:
     os.makedirs(LOG_DIR, exist_ok=True)
 except Exception:

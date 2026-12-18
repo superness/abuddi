@@ -339,7 +339,8 @@
 </div>
 
 <script>
-const API = 'http://localhost:8000';
+// Same origin as the page (the backend serves it). No CORS: cross-origin pages are refused.
+const API = location.protocol.startsWith('http') ? location.origin : 'http://127.0.0.1:8000';
 let currentSessionId = null;
 let isStreaming = false;
 

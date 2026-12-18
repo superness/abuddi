@@ -1,0 +1,8 @@
+# Test / build tooling. Install with: pip install -r requirements-dev.txt
+-r requirements.txt
+pytest>=8.0.0,<10
+pytest-asyncio>=0.23.0,<2
+# backends/ollama.py is not registered in backends.BACKENDS; only its tests import it.
+ollama>=0.4.0,<1
+# Builds the frozen backend: pyinstaller abuddi-backend.spec
+pyinstaller>=6.10,<7

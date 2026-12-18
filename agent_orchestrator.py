@@ -18,36 +18,47 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from paths import data_path, resource_path
+
 log = logging.getLogger("localllm.agent_orchestrator")
 
-AGENTS_DIR = os.path.join(os.path.dirname(__file__), "agents")
+# Bundled (read-only) agent definitions ship in RESOURCE_DIR/agents. User-created
+# or edited agents live in DATA_DIR/agents and override bundled ones by id. In a
+# dev checkout both resolve to the same source folder.
+BUNDLED_AGENTS_DIR = resource_path("agents")
+AGENTS_DIR = data_path("agents")
 
 # ─── Agent Registry ─────────────────────────────────────────────────────────
 
 _agent_cache: dict[str, dict] | None = None
 
 
-def reload_agents() -> dict[str, dict]:
-    """Scan the agents/ directory and load all agent definitions."""
-    global _agent_cache
-    agents = {}
-    if not os.path.isdir(AGENTS_DIR):
-        _agent_cache = agents
-        return agents
-
-    for fname in sorted(os.listdir(AGENTS_DIR)):
+def _load_agent_dir(directory: str, agents: dict[str, dict], user: bool) -> None:
+    if not os.path.isdir(directory):
+        return
+    for fname in sorted(os.listdir(directory)):
         if not fname.endswith(".json"):
             continue
-        fpath = os.path.join(AGENTS_DIR, fname)
+        fpath = os.path.join(directory, fname)
         try:
             with open(fpath, encoding="utf-8") as f:
                 agent = json.load(f)
             agent_id = agent.get("id", fname.replace(".json", ""))
             agent["_file"] = fname
+            agent["_user"] = user
             agents[agent_id] = agent
         except Exception as e:
-            print(f"[agent_orchestrator] Failed to load {fname}: {e}")
+            log.warning("Failed to load agent %s: %s", fpath, e)
 
+
+def reload_agents() -> dict[str, dict]:
+    """Load bundled agent definitions, then user agents (which override by id)."""
+    global _agent_cache
+    agents: dict[str, dict] = {}
+    same_dir = os.path.normcase(os.path.abspath(BUNDLED_AGENTS_DIR)) == os.path.normcase(os.path.abspath(AGENTS_DIR))
+    if not same_dir:
+        _load_agent_dir(BUNDLED_AGENTS_DIR, agents, user=False)
+    _load_agent_dir(AGENTS_DIR, agents, user=True)
     _agent_cache = agents
     return agents
 
@@ -155,6 +166,8 @@ def delete_agent(agent_id: str) -> None:
     existing = get_agents().get(agent_id)
     if existing is None:
         raise KeyError(agent_id)
+    if not existing.get("_user", True):
+        raise PermissionError(f"{agent_id!r} is a bundled agent and cannot be deleted")
     fname = existing.get("_file") or f"{agent_id}.json"
     try:
         os.remove(os.path.join(AGENTS_DIR, fname))
@@ -261,7 +274,7 @@ MAESTRO_DECISION: DELEGATE
   "hat": "feature-owner",
   "priority": 1,
   "context": "Full description of what this agent should do, with all context needed to work independently.",
-  "workingDirectory": "C:/github/deepconsole"
+  "workingDirectory": "<working_dir>"
 }
 [/SUBTASK]
 
@@ -271,13 +284,14 @@ MAESTRO_DECISION: DELEGATE
   "hat": "feature-owner",
   "priority": 1,
   "context": "...",
-  "workingDirectory": "C:/github/deepconsole"
+  "workingDirectory": "<working_dir>"
 }
 [/SUBTASK]
 ```
 
 Emit at least TWO `[SUBTASK]...[/SUBTASK]` blocks, each a narrower slice than the
-parent task. Use hat names like: `feature-owner`, `product-maestro`, `researcher`.
+parent task. Set "workingDirectory" to the absolute directory the subtask works in;
+leave it as "<working_dir>" (or omit it) to use your own session's working directory. Use hat names like: `feature-owner`, `product-maestro`, `researcher`.
 
 **A single SUBTASK block is not a valid delegation.** If you only have one piece
 of work, that is an IMPLEMENT, not a DELEGATE — score it < 20 and do it yourself.
@@ -519,6 +533,22 @@ class SubAgentDispatch:
 
             asyncio.create_task(_cleanup())
 
+    def _subtask_working_dir(self, subtask: dict, parent_session_id: str, owner: str) -> str | None:
+        """The directory a delegated child works in.
+
+        Uses the subtask's explicit workingDirectory when it is a real path;
+        a missing value or the prompt placeholder ("<working_dir>") inherits
+        the parent session's working_dir. Returns None only if neither is
+        known, in which case the engine applies its own default."""
+        wd = (subtask.get("workingDirectory") or "").strip()
+        if wd and not (wd.startswith("<") and wd.endswith(">")):
+            return wd
+        try:
+            parent = self._engine.get_session(parent_session_id, owner=owner)
+            return parent.get("working_dir") or None
+        except Exception:
+            return None
+
     async def _create_sub_agent_session(
         self,
         parent_session_id: str,
@@ -531,6 +561,7 @@ class SubAgentDispatch:
     ) -> dict:
         """Create a sub-agent session and return its execution future."""
         hat_id = resolve_hat(subtask.get("hat", "sub-ic"))
+        working_dir = self._subtask_working_dir(subtask, parent_session_id, owner)
 
         def _emit(phase: str, **extra):
             if progress_queue is None:
@@ -551,7 +582,11 @@ class SubAgentDispatch:
         # Build system prompt with agent hat + subtask context
         system_prompt = get_agent_system_prompt(
             hat_id,
-            extra_context=f"This is a delegated subtask from parent session {parent_session_id}.\n\n{subtask.get('context', '')}"
+            extra_context=(
+                f"This is a delegated subtask from parent session {parent_session_id}.\n\n"
+                + (f"Working directory: {working_dir}\n\n" if working_dir else "")
+                + subtask.get("context", "")
+            ),
         )
 
         # Create child session via engine
@@ -559,7 +594,7 @@ class SubAgentDispatch:
             system_prompt=system_prompt,
             backend="abuddi-deepseek",
             owner=owner,
-            working_dir=subtask.get("workingDirectory"),
+            working_dir=working_dir,
             is_subagent=True,
             delegation_depth=depth + 1,
             browser_port=browser_port,
@@ -608,7 +643,7 @@ class SubAgentDispatch:
                 try:
                     import tools as _tools
                     _tools.git_checkpoint(
-                        subtask.get("workingDirectory"),
+                        session.get("working_dir"),
                         f"agent({hat_id}): {subtask.get('name', 'subtask')}",
                     )
                 except Exception:

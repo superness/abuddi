@@ -17,10 +17,12 @@ import session_title as _title
 import knowledge as _knowledge
 import grimoire as _grimoire
 import context_manager as _context
+import git_workflow as _gitwf
+from paths import data_path
 
 log = logging.getLogger("localllm.engine")
 
-SESSIONS_DIR = "sessions"
+SESSIONS_DIR = data_path("sessions")
 
 os.makedirs(SESSIONS_DIR, exist_ok=True)
 
@@ -82,11 +84,39 @@ SUBAGENT_TOOLS = [
 ]
 
 
+_WORKFLOW_TOOL_PREFIX = "code_workflow_"
+
+
+def _tool_name(schema: dict) -> str:
+    return schema.get("function", {}).get("name", "")
+
+
 def _tools_for_session(session: dict) -> list:
     """Pick the tool schema list for a session.
 
-    Subagents (delegated children) never get `ask_user`."""
-    return SUBAGENT_TOOLS if session.get("is_subagent") else TOOLS
+    Subagents (delegated children) never get `ask_user`. The opt-in git
+    workflow tools (code_workflow_*) are only offered when
+    git_workflow.workflow_enabled() — otherwise the model would be handed
+    tools that assume a developer setup and just fail."""
+    tools = SUBAGENT_TOOLS if session.get("is_subagent") else TOOLS
+    if not _gitwf.workflow_enabled():
+        tools = [t for t in tools if not _tool_name(t).startswith(_WORKFLOW_TOOL_PREFIX)]
+    return tools
+
+
+def default_working_dir() -> str:
+    """Working directory used when a session is created without one.
+
+    $ABUDDI_DEFAULT_WORKING_DIR if set, else the user's home directory. Never
+    the server's CWD (for the packaged app that is the install folder) and
+    never a developer checkout path."""
+    env = os.environ.get("ABUDDI_DEFAULT_WORKING_DIR", "").strip()
+    return os.path.abspath(os.path.expanduser(env or "~"))
+
+
+def resolve_working_dir(working_dir: str | None) -> str:
+    """The session's working_dir if given, else `default_working_dir()`."""
+    return working_dir or default_working_dir()
 
 
 def _format_memory_tier(label: str, data: dict) -> str:
@@ -150,7 +180,8 @@ def build_system_prompt(
     """Build the standard system prompt with memory sections."""
     parts = [
         "You are an agentic AI assistant running inside DeepConsole \u2014 an Electron desktop app with an integrated browser. You think, act, verify, and iterate autonomously.",
-        f"Working directory: {working_dir or 'C:/github/deepconsole'}",
+        f"Working directory: {resolve_working_dir(working_dir)}\n"
+        "Relative paths in file and command tools resolve against this directory.",
     ]
 
     # Knowledge curation section
@@ -248,29 +279,32 @@ def build_system_prompt(
         "**You MUST NOT do the work yourself when score > 50. Emit MAESTRO_DECISION: DELEGATE and stop.**"
     )
 
-    # Git Workflow Policy
-    parts.append(
-        "## Git Workflow Policy (NON-NEGOTIABLE for Code Changes)\n\n"
-        "All significant code changes MUST go through the following workflow:\n\n"
-        "1. **code_workflow_start(task)** — Call this FIRST before any `write_file`, `edit_file`, or `append_file` "
-        "for non-trivial changes. This creates a git feature branch.\n"
-        "2. **Make your code changes** — Use write_file/edit_file/append_file as normal.\n"
-        "3. **code_workflow_submit(files, description)** — Stage, commit, and submit changes to ClaudePlus "
-        "for automated code review (like Dr. Claude).\n"
-        "4. **Review the result** — If APPROVED, call code_workflow_merge(). "
-        "If CHANGES_REQUESTED, fix the issues and call code_workflow_submit() again.\n"
-        "5. **code_workflow_merge()** — Merge the feature branch to main.\n\n"
-        "Use `code_workflow_status()` to check where you are in the workflow.\n"
-        "Use `code_workflow_abort()` to discard changes and cancel the workflow.\n\n"
-        "Tools available:\n"
-        "  - `code_workflow_start(task)` — creates feature branch\n"
-        "  - `code_workflow_submit(files, description)` — commits + gets Claude review\n"
-        "  - `code_workflow_status()` — check active branch and review status\n"
-        "  - `code_workflow_merge()` — merge approved changes\n"
-        "  - `code_workflow_abort()` — discard branch\n\n"
-        "**Exception:** Trivial single-file changes (typo fixes, minor config tweaks) "
-        "can bypass the workflow if you explicitly ask the user for permission first."
-    )
+    # Git Workflow (opt-in: ABUDDI_GIT_WORKFLOW=1 and/or ABUDDI_CLAUDEPLUS_URL).
+    # Only describe it when the tools are actually offered (_tools_for_session).
+    if _gitwf.workflow_enabled():
+        review_line = (
+            "3. **code_workflow_submit(files, description)** \u2014 Stage, commit, and submit the "
+            "changes for automated code review.\n"
+            "4. **Review the result** \u2014 If APPROVED, call code_workflow_merge(). "
+            "If CHANGES_REQUESTED, fix the issues and call code_workflow_submit() again.\n"
+            if _gitwf.review_enabled() else
+            "3. **code_workflow_submit(files, description)** \u2014 Stage and commit the changes "
+            "(automated review is not configured, so none is run).\n"
+            "4. **Check the result** \u2014 then merge or abort.\n"
+        )
+        parts.append(
+            "## Git Workflow (for code changes in a git repository)\n\n"
+            "When the working directory is a git repository and you are making non-trivial "
+            "code changes, use this workflow:\n\n"
+            "1. **code_workflow_start(task)** \u2014 Creates a git feature branch in the repo "
+            "containing the working directory.\n"
+            "2. **Make your code changes** \u2014 Use write_file/edit_file/append_file as normal.\n"
+            + review_line +
+            "5. **code_workflow_merge()** \u2014 Merge the feature branch to main.\n\n"
+            "Use `code_workflow_status()` to check where you are in the workflow and "
+            "`code_workflow_abort()` to discard the branch. If the working directory is not a "
+            "git repository these tools return an error \u2014 edit files directly instead."
+        )
 
     return "\n\n".join(parts)
 
@@ -312,6 +346,9 @@ def create_session(
     session_id = uuid.uuid4().hex[:12]
     session_path = os.path.join(SESSIONS_DIR, f"{owner}_{session_id}.json")
 
+    # One source of truth: the stored working_dir drives both the prompt and
+    # the tools' default cwd / relative-path base (safe_dispatch workspace).
+    working_dir = resolve_working_dir(working_dir)
     if system_prompt is None:
         system_prompt = build_system_prompt(working_dir=working_dir)
 
@@ -843,9 +880,12 @@ async def chat_session(
                                 history.append({"role": "tool", "tool_call_id": call_id,
                                                 "content": busy, "timestamp": _now()})
                                 continue
+                        session_wd = resolve_working_dir(session.get("working_dir"))
+                        if name.startswith(_WORKFLOW_TOOL_PREFIX) and isinstance(args, dict):
+                            args = {**args, "working_dir": session_wd}
                         result = await asyncio.get_running_loop().run_in_executor(
                             None, safe_dispatch, name, args, browser_port,
-                            session.get("working_dir"))
+                            session_wd)
                         yield {"event": "tool_result", "data": {"name": name, "result": result}}
                         _broadcast(session_id, "tool_result",
                                    {"name": name, "result": result[:200]})

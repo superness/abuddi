@@ -158,10 +158,13 @@ def test_delete_session_raises_for_missing(sessions_dir):
         delete_session("nonexistent")
 
 
-def test_build_system_prompt_contains_cwd():
-    prompt = build_system_prompt()
+def test_build_system_prompt_contains_default_working_dir(monkeypatch):
+    # No working_dir given -> the user's home dir (never a developer checkout).
     import os
-    assert os.getcwd().replace("\\", "/") in prompt
+    monkeypatch.delenv("ABUDDI_DEFAULT_WORKING_DIR", raising=False)
+    prompt = build_system_prompt()
+    assert f"Working directory: {os.path.abspath(os.path.expanduser('~'))}" in prompt
+    assert "C:/github" not in prompt
 
 
 async def test_chat_session_yields_done_event(sessions_dir):

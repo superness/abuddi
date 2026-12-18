@@ -9,7 +9,13 @@ import re
 import httpx
 import os
 
-load_dotenv()
+import paths
+
+# .env lookup is cwd-independent: DATA_DIR first (user config for installed
+# builds), then the source folder (dev). Existing env vars always win.
+load_dotenv(paths.data_path(".env"))
+if paths.SOURCE_DIR != paths.DATA_DIR and not paths.FROZEN:
+    load_dotenv(os.path.join(paths.SOURCE_DIR, ".env"))
 
 logging.basicConfig(
     # INFO, not DEBUG: DEBUG logged one line PER STREAMED TOKEN straight to
@@ -18,14 +24,13 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     handlers=[
         logging.StreamHandler(sys.stderr),
-        logging.FileHandler("localllm-abuddi.log", encoding="utf-8"),
+        logging.FileHandler(paths.data_path("localllm-abuddi.log"), encoding="utf-8"),
     ],
 )
 log = logging.getLogger("localllm")
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Query
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, field_validator
 import engine
 import memory as _memory
@@ -57,12 +62,53 @@ set_orchestrator_engine(engine)
 
 app = FastAPI(title="LocalLLM Service (Abuddi)")
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# ─── Auth ────────────────────────────────────────────────────────────────────
+# DeepConsole generates a random per-backend-lifetime token and passes it in
+# ABUDDI_AUTH_TOKEN. When set, every route except GET /health requires
+# `Authorization: Bearer <token>`. The value is removed from os.environ so
+# commands the agent runs (run_command etc.) don't inherit it.
+# No CORS: DeepConsole talks to this server from its main process, never from
+# a browser page, and any request carrying a foreign Origin header (i.e. a web
+# page in some browser) is refused outright. Same-origin requests from this
+# server's own dev pages (/, /monitor) are allowed through the Origin check but
+# still need the token when auth is on.
+_AUTH_TOKEN = os.environ.pop("ABUDDI_AUTH_TOKEN", "") or None
+_AUTH_OPEN_PATHS = {"/health"}
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+if _AUTH_TOKEN is None:
+    log.warning("ABUDDI_AUTH_TOKEN is not set: the API is UNAUTHENTICATED (dev mode). "
+                "Any local process can drive it. DeepConsole always sets a token.")
+
+
+def _origin_allowed(origin: str, request: Request) -> bool:
+    """Only this server's own origin (loopback host, same listening port)."""
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(origin)
+        port = u.port
+    except ValueError:
+        return False
+    server = request.scope.get("server") or (None, None)
+    return u.scheme == "http" and u.hostname in _LOOPBACK_HOSTS and port is not None and port == server[1]
+
+
+def _bearer_ok(request: Request) -> bool:
+    import hmac
+    scheme, _, tok = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not tok:
+        return False
+    return hmac.compare_digest(tok.strip().encode("utf-8"), _AUTH_TOKEN.encode("utf-8"))
+
+
+@app.middleware("http")
+async def _auth_guard(request: Request, call_next):
+    origin = request.headers.get("origin")
+    if origin is not None and not _origin_allowed(origin, request):
+        return JSONResponse(status_code=403, content={"detail": "cross-origin requests are not allowed"})
+    if _AUTH_TOKEN and request.url.path not in _AUTH_OPEN_PATHS and not _bearer_ok(request):
+        return JSONResponse(status_code=401, content={"detail": "unauthorized"},
+                            headers={"WWW-Authenticate": "Bearer"})
+    return await call_next(request)
 
 
 _SESS_RE = re.compile(r"/sessions/([0-9a-fA-F]+)")
@@ -123,6 +169,7 @@ class CreateSessionRequest(BaseModel):
 class ChatRequest(BaseModel):
     message: str
     browser_port: int | None = None
+    browser_token: str | None = None  # bearer token for that instance's Browser API
 
 
 class RespondRequest(BaseModel):
@@ -238,6 +285,9 @@ async def chat(session_id: str, body: ChatRequest, owner: str = Depends(get_owne
     except FileNotFoundError:
         log.warning("chat_request session_not_found session=%s owner=%s", session_id, owner)
         raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
+    if body.browser_port and body.browser_token:
+        import tools as _tools
+        _tools.register_browser_token(body.browser_port, body.browser_token)
 
     async def sse_stream():
         log.debug("sse_stream started session=%s", session_id)
@@ -778,9 +828,18 @@ async def brainworms_stream():
 # ─── Monitor & UI ────────────────────────────────────────────────────────────
 
 
+def _deepconsole_page(*parts: str):
+    """Dev-only pages that live in a sibling ../deepconsole checkout (resolved
+    from the source folder, not cwd). Not shipped in frozen builds -> 404."""
+    path = os.path.join(os.path.dirname(paths.SOURCE_DIR), "deepconsole", *parts)
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="page not available in this build")
+    return FileResponse(path)
+
+
 @app.get("/monitor")
 def monitor_ui():
-    return FileResponse("monitor.html")
+    return FileResponse(paths.resource_path("monitor.html"))
 
 
 @app.get("/monitor/stream")
@@ -806,12 +865,25 @@ async def monitor_stream():
 
 @app.get("/")
 def ui():
-    return FileResponse("index.html")
+    return FileResponse(paths.resource_path("index.html"))
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "localllm-abuddi", "backends": sorted(BACKENDS.keys())}
+    # Unauthenticated: identity + version only (no paths or user data).
+    return {
+        "status": "ok",
+        "service": "localllm-abuddi",
+        "version": paths.VERSION,
+        "auth": _AUTH_TOKEN is not None,
+        "backends": sorted(BACKENDS.keys()),
+    }
+
+
+@app.get("/auth/check")
+def auth_check():
+    """Authenticated no-op: lets a client confirm its token is accepted."""
+    return {"ok": True}
 
 
 # ─── Knowledge Base Endpoints ────────────────────────────────────────────────
@@ -909,13 +981,13 @@ Rules:
 @app.get("/resume-roast")
 def resume_roast_page():
     """Serve the AI Resume Roast vending machine page."""
-    return FileResponse("../deepconsole/ai-resume-roast.html")
+    return _deepconsole_page('ai-resume-roast.html')
 
 
 @app.get("/citation-finder")
 def citation_finder_page():
     """Serve the Citation Finder HTML tool."""
-    return FileResponse("../deepconsole/citation-finder.html")
+    return _deepconsole_page('citation-finder.html')
 
 
 # ─── Citation Finder ─────────────────────────────────────────────────────────
@@ -1249,9 +1321,9 @@ def terminal_dashboard():
 @app.get("/terminal")
 def terminal_page():
     """Serve the terminal dashboard HTML page."""
-    return FileResponse("../deepconsole/renderer/terminal.html")
+    return _deepconsole_page('renderer', 'terminal.html')
 
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("PORT", "8000")))

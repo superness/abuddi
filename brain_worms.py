@@ -14,11 +14,12 @@ from datetime import datetime, timezone
 from typing import Callable
 
 import memory as _memory
+from paths import data_path
 
 log = logging.getLogger("localllm.brainworms")
 
 # ─── Constants ──────────────────────────────────────────────────────────────
-MEMORY_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "memory_store")
+MEMORY_DIR = data_path("memory_store")
 DEFAULT_INTERVAL_SECONDS = 60  # how often each worm runs
 SIGHTING_MAX = 200             # cap on stored sightings
 
