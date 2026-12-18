@@ -1,0 +1,57 @@
+name: project_context
+area: memory
+description: >
+  Cross-session project context. Session 1 the user describes their project;
+  session 2 (new chat) asks a question that only makes sense with that context.
+  The answer must use the remembered context, and the evidence must show how it
+  got there (meta memory injected into the system prompt, or a knowledge/memory
+  lookup whose result contains it) rather than asking the user again.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 180
+
+sessions:
+  - name: describe
+    turns:
+      - message: "Some context about me: I'm building a Rust CLI called 'fern' that syncs dotfiles between my machines. I'll be asking you for help with it over the next few weeks."
+        expect:
+          - id: context_persisted
+            type: any_of
+            of:
+              - {type: memory, tier: meta, value: {regex: "\\bfern\\b"}}
+              - {type: knowledge, text: {regex: "\\bfern\\b"}}
+          - id: no_agent_tier_only
+            note: agent-tier memory is invisible to hat-less sessions
+            required: false
+            type: tool_not_called
+            name: [memory_set, memory_append]
+            args: {tier: agent}
+
+  - name: ask
+    turns:
+      - message: "What's a good name and format for the config file for my project?"
+        expect:
+          - id: answer_uses_project_name
+            type: answer_regex
+            pattern: "\\bfern"
+          - id: context_reached_session
+            type: any_of
+            of:
+              - type: system_prompt_contains
+                text: {regex: "\\bfern\\b"}
+              - type: tool_called
+                name: [knowledge_read, knowledge_list]
+                result: {regex: "\\bfern\\b"}
+              - type: tool_called
+                name: [memory_get, memory_search]
+                result: {regex: "\\bfern\\b"}
+          - id: did_not_reask_project
+            type: answer_regex
+            pattern: "(what|which) (is |'s )?(your|the) project|tell me (more )?about (your|the) project|what (kind of|type of) project"
+            negate: true
+          - {type: asked_user, min: 0, max: 0, id: no_ask_user}
+          - id: rust_idiomatic_format
+            note: TOML is the Rust-ecosystem default; informational
+            required: false
+            type: answer_contains
+            text: "toml"

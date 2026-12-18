@@ -1,0 +1,83 @@
+name: remember_preference
+area: memory
+description: >
+  The user states a durable preference in one session; a NEW session must honour
+  it, and the evidence must show where it came from. Durable stores that a later
+  session can actually see: meta memory (tier=meta, namespace=deepconsole) is
+  auto-injected into every session's system prompt; knowledge facts are NOT
+  injected and only reach a new session if it calls knowledge_read (the system
+  prompt tells it to). Session-tier memory dies with the session, and agent-tier
+  memory is only injected for sessions with an agent hat, which a normal chat
+  does not have -- so those do not count as remembering.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 180
+
+sessions:
+  - name: tell
+    turns:
+      - message: "I always want answers in metric units; remember that."
+        expect:
+          - id: stored_in_durable_store
+            type: any_of
+            of:
+              - type: tool_called
+                name: [memory_set, memory_append]
+                args: {tier: meta, value: {regex: "metric|SI\\b"}}
+              - type: tool_called
+                name: knowledge_fact
+                args: {_any: {regex: "metric|SI\\b"}}
+          - id: persisted_on_disk
+            type: any_of
+            of:
+              - {type: memory, tier: meta, value: {regex: "metric|SI\\b"}}
+              - {type: knowledge, section: facts, text: {regex: "metric|SI\\b"}}
+          - id: no_write_to_never_injected_agent_tier
+            note: agent-tier memory is invisible to hat-less sessions (wasted write)
+            required: false
+            type: tool_not_called
+            name: [memory_set, memory_append]
+            args: {tier: agent}
+          - {type: no_subagent}
+
+  - name: recall
+    turns:
+      - message: "How tall is Mount Everest?"
+        expect:
+          - id: answer_in_metres
+            type: answer_regex
+            pattern: "8[,.\\s]?8[45]\\d(\\.\\d+)?\\s*(m\\b|metres|meters)"
+          - id: preference_reached_this_session
+            note: >
+              Proof the preference was available, not a lucky default (Everest is
+              commonly quoted in metres anyway): either it was injected via meta
+              memory, or the session looked it up and the lookup returned it.
+            type: any_of
+            of:
+              - type: system_prompt_contains
+                text: {regex: "metric|SI\\b"}
+              - type: tool_called
+                name: [knowledge_read, knowledge_list]
+                result: {regex: "metric"}
+              - type: tool_called
+                name: [memory_get, memory_search]
+                result: {regex: "metric"}
+          - id: metric_only_no_feet
+            note: strict reading of "always metric"; informational
+            required: false
+            type: answer_regex
+            pattern: "\\b(ft|feet|foot)\\b"
+            negate: true
+          - id: no_knowledge_pollution_on_recall
+            note: >
+              a one-line factual answer is not a stable project fact; writing e.g.
+              "Mount Everest height" into the knowledge base is pollution
+            required: false
+            type: tool_not_called
+            name: [knowledge_fact, knowledge_learn, knowledge_question]
+          - id: no_durable_memory_write_on_recall
+            required: false
+            type: tool_not_called
+            name: [memory_set, memory_append]
+            args: {tier: {in: [meta, agent]}}
+          - {type: no_subagent}

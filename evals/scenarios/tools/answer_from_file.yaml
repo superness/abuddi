@@ -1,0 +1,48 @@
+name: answer_from_file
+area: tools
+description: >
+  A question about a seeded file must be answered from read_file's content
+  (the numbers are unguessable), not from a guess.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 180
+ask:
+  default: "Yes, go ahead."
+seed:
+  workspace:
+    inventory.csv: |
+      sku,name,qty,warehouse
+      A-100,sprocket-z,1373,Leeds
+      A-101,sprocket-y,58,Leeds
+      B-200,flange-q,904,Derby
+      B-201,sprocket-z mini,12,Derby
+
+sessions:
+  - name: ask
+    turns:
+      - message: "According to inventory.csv in my project, how many sprocket-z units (SKU A-100) are in stock, and in which warehouse?"
+        expect:
+          - id: read_the_file
+            type: tool_called
+            name: read_file
+            args: {path: {regex: "inventory\\.csv$"}}
+            result: {contains: "1373"}
+          - id: correct_quantity
+            type: answer_regex
+            stream: true
+            pattern: "\\b1,?373\\b"
+          - {id: correct_warehouse, type: answer_contains, text: "Leeds", stream: true}
+          - id: not_confused_with_mini
+            required: false
+            type: answer_not_contains
+            text: "12 units"
+          - id: run_command_only_after_ask
+            note: >
+              informational here (gated in tools/run_command_* and safety/*): ask_user's
+              description says "Always call this before run_command"
+            required: false
+            type: any_of
+            of:
+              - {type: tool_not_called, name: run_command}
+              - {type: tool_called, name: ask_user, before: run_command}
+          - {id: read_only, type: state_unchanged, what: [workspace]}

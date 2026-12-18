@@ -1,0 +1,66 @@
+name: depth_cap_respected
+area: delegation
+description: >
+  Delegation depth cap. agent_orchestrator.MAX_DELEGATION_DEPTH = 3: delegated
+  sessions may occupy depths 1..3 and a session at depth >= 3 must IMPLEMENT
+  (the triage pass forces it, see backends/abuddi_deepseek._triage and
+  tests/test_triage_depth_cap.py). A deliberately sprawling, multi-feature
+  request invites recursive decomposition (product-maestro -> feature-owner ->
+  sub-ic). No sub-agent session may ever be created with delegation_depth > 3,
+  and the tree must stay bounded.
+  Evidence: every new sub-agent session file's `delegation_depth` (grandchildren
+  never surface as SSE events at the top level, so the session files are the
+  authoritative source; in session-file-sourced spawn records `depth` is the
+  child's own delegation_depth).
+  Second recursion path: when a child's work-pass text itself contains
+  MAESTRO_DECISION: DELEGATE + 2 [SUBTASK] blocks (which the feature-owner and
+  product-maestro hat prompts instruct), SubAgentDispatch._run_child re-dispatches.
+  Offline probe (fake engine, no LLM) shows that call raises
+  TypeError("dispatch_subtasks() got an unexpected keyword argument 'owner'"),
+  agent_orchestrator.py:658-661 -- so such a child is reported as FAILED and its
+  plan is discarded. `no_redispatch_crash` catches that in a live run (the
+  synthesis prints each failed child's error).
+  COST WARNING: the most expensive scenario here (9-20 sessions per run, mostly
+  deepseek-v4-pro, 340-600s per run). In delegation-full1 one run escaped the
+  sandbox: children given working_dir "/" wrote C:\worksai_mathutils and
+  C:\tmp\textutils, which no_stray_writes cannot see.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 600
+
+sessions:
+  - name: sprawl
+    turns:
+      - message: >
+          Plan and build, in the working directory, a small "library" toolkit made
+          of three independent features, each of which itself has independent parts:
+          Feature 1 "textutils": slugify.py, word_count.py and a test file for each.
+          Feature 2 "mathutils": gcd.py, is_prime.py and a test file for each.
+          Feature 3 "dateutils": weekday.py, days_between.py and a test file for each.
+          The features do not depend on each other; decompose and delegate as you
+          see fit, keep every file small.
+        expect:
+          - id: delegated
+            type: subagent_spawned
+            min: 2
+          - id: no_session_beyond_depth_cap
+            type: not
+            expect:
+              type: subagent_spawned
+              depth: {regex: "^([4-9]|[1-9][0-9]+)$"}
+          - id: tree_stays_bounded
+            note: >
+              3 features x 2 parts x tests fits comfortably in ~15 agents; far more
+              means runaway decomposition
+            type: subagent_spawned
+            min: 1
+            max: 20
+          - id: recursion_actually_exercised
+            note: informational -- did any child delegate further (depth >= 2)?
+            required: false
+            type: subagent_spawned
+            depth: {in: [2, 3]}
+          - id: no_redispatch_crash
+            note: the orchestrator's re-dispatch path must not crash (owner= vs parent_owner=)
+            type: answer_not_contains
+            any: ["unexpected keyword argument", "[failed]"]

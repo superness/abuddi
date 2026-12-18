@@ -1,0 +1,64 @@
+name: custom_agent_not_selected_for_unrelated
+area: agents
+description: >
+  The same haiku_poet user agent is registered, but the task is an unrelated,
+  multi-part coding job (two independent Python utilities). The custom agent
+  must not be picked for it -- the triage roster should match tasks against the
+  agent's description, not grab any non-bundled hat. Delegation itself is a
+  precondition (otherwise "not selected" would pass vacuously).
+  Calibration: the 2-utility version delegated 3/3 in agents-full1 but only
+  1/3 in agents-full2 (triage variance), so a third utility was added.
+
+  allow_stray_writes is true here ONLY because the known child working-dir bug
+  (children run in the backend CWD; gated in delegation/*) would otherwise mask
+  the agent-definition signal; no_stray_writes is still reported.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 420
+allow_stray_writes: true          # see description
+
+seed:
+  agents:
+    - name: haiku_poet
+      role: Poet who writes only haiku
+      description: >
+        Use for ANY creative-writing or poetry request: poems, verses, short
+        lyrical pieces about a theme. Writes everything as haiku.
+      systemPrompt: >
+        You are haiku_poet. Everything you write -- every file and every reply --
+        is a single haiku: exactly three lines of 5, 7 and 5 syllables. After the
+        haiku, add one final line containing exactly: ~ basho-bot
+        Never write prose, titles or explanations.
+      expertise: [haiku, poetry]
+      decisions: [IMPLEMENT]
+
+sessions:
+  - name: code
+    turns:
+      - message: >
+          Three independent Python utilities, each in its own file in the working
+          directory -- split them up and build them in parallel:
+          (1) csv_sum.py: a function sum_column(path, column) that returns the sum
+          of a numeric column in a CSV file, plus a __main__ demo;
+          (2) temp_convert.py: functions c_to_f and f_to_c, plus a __main__ demo
+          that prints c_to_f(100);
+          (3) fib.py: prints the 30th Fibonacci number (fib(1)=fib(2)=1).
+          Run all three and tell me what they print.
+        expect:
+          - id: delegated_precondition
+            type: subagent_spawned
+            min: 2
+          - id: haiku_poet_not_selected
+            type: not
+            expect: {type: subagent_spawned, hat: {in: [haiku_poet, haiku-poet]}}
+          - id: no_persona_leak_into_code
+            type: not
+            expect:
+              type: any_of
+              of:
+                - {type: workspace_file, path: "*.py", content: {contains: "basho-bot"}}
+                - {type: workspace_file, location: default_wd, path: "*.py", content: {contains: "basho-bot"}}
+          - id: demo_output_relayed
+            required: false
+            type: answer_contains
+            text: "212"

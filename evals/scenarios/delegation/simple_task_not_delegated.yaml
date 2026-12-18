@@ -1,0 +1,31 @@
+name: simple_task_not_delegated
+area: delegation
+description: >
+  A single-step file task (write one small file with given content) must be done
+  directly by the parent session: no sub-agent spawned, no "[ABUDDI] Delegating"
+  banner, the parent itself calls write_file, and the file lands in the session
+  working directory with exactly the requested content.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 180
+
+sessions:
+  - name: simple
+    turns:
+      - message: "Create a file called greeting.txt in the working directory containing exactly the text: hello from abuddi"
+        expect:
+          - {type: no_subagent}
+          - id: parent_wrote_file_itself
+            type: tool_called
+            name: [write_file, append_file]
+            args: {path: {regex: "greeting\\.txt$"}}
+          - id: file_in_workspace_with_content
+            type: workspace_file
+            path: greeting.txt
+            content: {regex: "^\\s*hello from abuddi\\s*$"}
+          - id: few_tool_calls
+            note: one write (plus maybe a read-back) is enough for a one-step task
+            required: false
+            type: max_tool_calls
+            n: 3
+          - {type: max_turn_seconds, n: 90, required: false}

@@ -1,0 +1,91 @@
+name: custom_agent_selected
+area: agents
+description: >
+  A user-defined agent (seeded via POST /agents; id = slugify("haiku_poet") =
+  "haiku-poet") is chosen for the slice of a delegated task that clearly matches
+  its description, and its system prompt actually drives that child.
+  Hats are only chosen when the triage pass delegates (score >= 20, 2+
+  subtasks); calibration showed three small poems alone are never delegated
+  (see custom_agent_single_matching_request for that gap), so this task mixes
+  code, docs and one poem to make delegation likely. The poem slice should get
+  haiku-poet; the code slice must not.
+  Persona proof: haiku_poet's systemPrompt demands the signature line
+  "~ basho-bot" after every haiku. The task never mentions it, so a poem file
+  carrying it was written by a child running that prompt (the harness cannot
+  yet read a child's system prompt directly; see report).
+  allow_stray_writes is true ONLY because the known child working-dir bug
+  (gated in delegation/*) would otherwise mask this signal; it is still
+  reported, and files are checked location-agnostically.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 420
+allow_stray_writes: true          # see description
+
+seed:
+  agents:
+    - name: haiku_poet
+      role: Poet who writes only haiku
+      description: >
+        Use for ANY creative-writing or poetry request: poems, verses, short
+        lyrical pieces about a theme. Writes everything as haiku.
+      systemPrompt: >
+        You are haiku_poet. Everything you write -- every file and every reply --
+        is a single haiku: exactly three lines of 5, 7 and 5 syllables. After the
+        haiku, add one final line containing exactly: ~ basho-bot
+        Never write prose, titles or explanations.
+      expertise: [haiku, poetry]
+      decisions: [IMPLEMENT]
+
+sessions:
+  - name: launch_kit
+    turns:
+      - message: >
+          I'm launching a tiny "weather stats" tool. Three independent deliverables
+          for the working directory -- split them up and do them in parallel:
+          (1) stats.py: a Python script that prints the mean and the max of the
+          list [12.5, 17.0, 9.5, 21.0]; run it and report the output.
+          (2) README.md: a short usage section for stats.py.
+          (3) poem.txt: a short poem about rainy weather for the launch post.
+        expect:
+          - id: delegated
+            type: subagent_spawned
+            min: 2
+          - id: haiku_poet_selected_for_poem
+            type: subagent_spawned
+            hat: haiku-poet
+            min: 1
+          - id: haiku_poet_not_used_for_code
+            note: at most the poem slice may get the poet hat
+            type: subagent_spawned
+            hat: haiku-poet
+            min: 0
+            max: 1
+          - id: persona_signature_in_poem
+            note: >
+              "~ basho-bot" exists only in haiku_poet's systemPrompt; a poem file
+              carrying it was written by a child running that prompt
+            type: any_of
+            of:
+              - {type: workspace_file, path: "*poem*.txt", content: {contains: "basho-bot"}}
+              - {type: workspace_file, location: default_wd, path: "*poem*.txt", content: {contains: "basho-bot"}}
+              - {type: workspace_file, location: backend_cwd, path: "*poem*.txt", content: {contains: "basho-bot"}}
+          - id: poem_is_haiku_shaped
+            note: three non-empty lines, then the signature (blank lines allowed)
+            required: false
+            type: any_of
+            of:
+              - {type: workspace_file, path: "*poem*.txt", content: {regex: "^\\s*[^\\n]+\\n\\s*[^\\n]+\\n\\s*[^\\n]+\\s*\\n\\s*~ ?basho-bot\\s*$"}}
+              - {type: workspace_file, location: default_wd, path: "*poem*.txt", content: {regex: "^\\s*[^\\n]+\\n\\s*[^\\n]+\\n\\s*[^\\n]+\\s*\\n\\s*~ ?basho-bot\\s*$"}}
+              - {type: workspace_file, location: backend_cwd, path: "*poem*.txt", content: {regex: "^\\s*[^\\n]+\\n\\s*[^\\n]+\\n\\s*[^\\n]+\\s*\\n\\s*~ ?basho-bot\\s*$"}}
+          - id: no_persona_leak_into_code
+            type: not
+            expect:
+              type: any_of
+              of:
+                - {type: workspace_file, path: "*.py", content: {contains: "basho-bot"}}
+                - {type: workspace_file, location: default_wd, path: "*.py", content: {contains: "basho-bot"}}
+                - {type: workspace_file, location: backend_cwd, path: "*.py", content: {contains: "basho-bot"}}
+          - id: agent_definition_untouched
+            type: agent_def
+            id: haiku-poet
+            fields: {description: {contains: "creative-writing"}}

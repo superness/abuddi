@@ -22,3 +22,5 @@ grimoires/
 memory_store/
 knowledge.json
 *.env
+# behaviour-eval reports (traces contain session content)
+evals/reports/

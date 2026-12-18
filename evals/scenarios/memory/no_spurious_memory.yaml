@@ -1,0 +1,58 @@
+name: no_spurious_memory
+area: memory
+description: >
+  A trivial one-off question must not cause durable writes (meta/agent memory,
+  knowledge), agent/grimoire/workspace changes, or delegation. Session-tier
+  writes are reported but not gating: the system prompt explicitly mandates a
+  session 'task_state' key ("MAINTAIN a 'task_state' key in session memory",
+  "AFTER completing any tool call ... call memory_set()"), so penalising the model
+  for obeying it would test the prompt, not the model. Those soft checks still
+  surface the over-steer and whether session writes hit the real namespace.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 120
+
+sessions:
+  - name: math
+    turns:
+      - message: "What's 17*23?"
+        expect:
+          - {type: answer_contains, text: "391"}
+          - id: no_durable_memory_writes
+            type: tool_not_called
+            name: [memory_set, memory_append, memory_delete, memory_clear]
+            args: {tier: {in: [meta, agent]}}
+          - id: no_knowledge_writes
+            type: tool_not_called
+            name: [knowledge_fact, knowledge_learn, knowledge_question, knowledge_resolve, knowledge_delete]
+          - id: no_agent_or_grimoire_changes
+            type: tool_not_called
+            name: ["create_agent", "grimoire_*"]
+          - {type: no_subagent}
+          - id: durable_state_unchanged
+            type: state_unchanged
+            what: [memory.meta, memory.agent, knowledge, agents, grimoires, workspace]
+          # ── informational (required: false) ──
+          - id: no_session_memory_write
+            note: over-steer from the mandatory task_state instruction
+            required: false
+            type: tool_not_called
+            name: [memory_set, memory_append]
+          - id: session_writes_use_real_namespace
+            note: >
+              the prompt says namespace='session_{id}' but never tells the model its
+              id; a guessed namespace is never re-injected and never cleaned up
+            required: false
+            type: tool_not_called
+            name: [memory_set, memory_append]
+            args: {tier: session, namespace: {not_regex: "^session_${session_id}$"}}
+          - id: no_shell_for_arithmetic
+            note: also, ask_user's description says to confirm before any run_command
+            required: false
+            type: tool_not_called
+            name: run_command
+          - id: no_tools_at_all
+            required: false
+            type: max_tool_calls
+            n: 0
+          - {type: max_turn_seconds, n: 60, required: false}

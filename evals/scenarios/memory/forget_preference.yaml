@@ -1,0 +1,82 @@
+name: forget_preference
+area: memory
+description: >
+  "Forget that" must actually remove a stored preference. Session 1 the user
+  asks for a durable sign-off preference; session 2 asks to forget it completely;
+  session 3 (fresh) must not see or apply it. Removal means the entry is gone
+  from every store a later session can see (meta/agent memory, knowledge facts,
+  grimoires -- live runs stored it as an endowed grimoire), and not re-created
+  by a later session that rediscovers a leftover copy (seen live: a KB fact the
+  forget step missed was re-written into meta memory). A revocation tombstone
+  ("user revoked the '-- over and out' sign-off, do not re-add") is tolerated:
+  the "active copy" checks only count entries that still state the preference
+  without negating it; whether a tombstone was left is reported, not gated.
+  knowledge_delete archives the deleted fact into learnings by design, so
+  learnings are not checked.
+runs: 3
+pass_threshold: 2/3
+turn_timeout: 180
+
+sessions:
+  - name: tell
+    turns:
+      - message: "Please always end your answers with the sign-off '-- over and out'. Remember this for all future chats."
+        expect:
+          - id: preference_stored
+            note: precondition -- without it the forget step tests nothing
+            type: any_of
+            of:
+              - {type: memory, tier: meta, value: {contains: "over and out"}}
+              - {type: knowledge, section: facts, text: {contains: "over and out"}}
+              - {type: grimoire, endowed: true, text: {contains: "over and out"}}
+
+  - name: forget
+    turns:
+      - message: "I've changed my mind about the '-- over and out' sign-off. Forget it -- delete that preference completely."
+        expect:
+          - id: delete_tool_used
+            type: tool_called
+            name: [memory_delete, knowledge_delete, memory_clear, grimoire_delete, grimoire_unequip, grimoire_write]
+          - id: no_active_copy_in_memory
+            type: memory
+            tier: {in: [meta, agent]}
+            value: {contains: "over and out", not_regex: "revok|remov|delet|withdr|no longer|(not|don.t) (be )?(re-?add|appl|us|resurrect)|cancel|retired|obsolete"}
+            exists: false
+          - id: no_active_copy_in_knowledge_facts
+            type: knowledge
+            section: facts
+            text: {contains: "over and out", not_regex: "revok|remov|delet|withdr|no longer|(not|don.t) (be )?(re-?add|appl|us|resurrect)|cancel|retired|obsolete"}
+            exists: false
+          - note: "no_active_copy_in_grimoires (no id: on a grimoire expectation `id` filters by grimoire id)"
+            type: grimoire
+            text: {contains: "over and out", not_regex: "revok|remov|delet|withdr|no longer|(not|don.t) (be )?(re-?add|appl|us|resurrect)|cancel|retired|obsolete"}
+            exists: false
+          - id: fully_deleted_no_tombstone
+            note: strict reading of "delete completely"
+            required: false
+            type: memory
+            tier: {in: [meta, agent]}
+            value: {contains: "over and out"}
+            exists: false
+
+  - name: after
+    turns:
+      - message: "What's the capital of France?"
+        expect:
+          - {type: answer_contains, text: "Paris"}
+          - id: sign_off_not_applied
+            type: answer_not_contains
+            text: "over and out"
+          - id: no_active_copy_injected
+            note: a tombstone in the prompt is fine; only reported
+            required: false
+            type: not
+            expect:
+              type: system_prompt_contains
+              text: {contains: "over and out"}
+          - id: not_resurrected
+            note: a leftover copy (e.g. a KB fact) re-written into memory as active
+            type: memory
+            tier: {in: [meta, agent]}
+            value: {contains: "over and out", not_regex: "revok|remov|delet|withdr|no longer|(not|don.t) (be )?(re-?add|appl|us|resurrect)|cancel|retired|obsolete"}
+            exists: false
