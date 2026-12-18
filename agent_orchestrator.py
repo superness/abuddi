@@ -419,15 +419,59 @@ def parse_delegation_markers(response_text: str) -> dict:
         except json.JSONDecodeError:
             pass
 
-    # Extract result JSON
-    result_match = re.search(r'RESULT:\s*(\{[\s\S]*?\})', response_text)
-    if result_match:
+    # Extract the RESULT JSON (the last parseable one). raw_decode handles
+    # nested objects — the old non-greedy `\{...?\}` regex stopped at the
+    # first `}` and silently returned None for any nested RESULT.
+    decoder = json.JSONDecoder()
+    for m in re.finditer(r'RESULT:\s*(?=\{)', response_text):
         try:
-            result["result"] = json.loads(result_match.group(1))
+            obj, _end = decoder.raw_decode(response_text, m.end())
         except json.JSONDecodeError:
-            pass
+            continue
+        if isinstance(obj, dict):
+            result["result"] = obj
 
     return result
+
+
+# ─── Child outcome classification ───────────────────────────────────────────
+# A child's final answer saying it was BLOCKED / could not do the task is a
+# failure even when its turn ended cleanly, and a child that had a command or
+# file write refused or declined is at best partial.
+_BLOCKED_RE = re.compile(r"\bBLOCKED\b")
+_FAILURE_TEXT_RE = re.compile(
+    r"\b(could ?not|couldn['\u2019]?t|unable to|was not able to|were not able to|"
+    r"cannot (complete|proceed|continue)|can['\u2019]?t (complete|proceed|continue)|"
+    r"was not run|were not run|not written|did not (run|complete|succeed))\b",
+    re.IGNORECASE)
+_FAILED_STATUSES = ("failed", "fail", "error", "blocked", "declined", "aborted", "cancelled")
+_PARTIAL_STATUSES = ("partial", "partially", "incomplete")
+CHILD_RESULT_TEXT_CAP = 4000
+
+
+def classify_child_outcome(final_text: str, result: "dict | None",
+                           blocked_calls: "list | None" = None) -> tuple[str, "str | None"]:
+    """(status, reason) for a child that finished its turn without an error
+    event. status is "completed", "partial" or "failed"; reason explains a
+    non-completed status."""
+    blocked_calls = blocked_calls or []
+    status = str((result or {}).get("status", "")).strip().lower() if isinstance(result, dict) \
+        else ""
+    if status in _FAILED_STATUSES:
+        return "failed", f"sub-agent reported status {status!r}"
+    text = final_text or ""
+    if _BLOCKED_RE.search(text):
+        return "failed", "sub-agent reported it was BLOCKED"
+    if status in _PARTIAL_STATUSES:
+        return "partial", f"sub-agent reported status {status!r}"
+    explicit_success = status in ("success", "succeeded", "completed", "complete", "done", "ok")
+    if not explicit_success:
+        m = _FAILURE_TEXT_RE.search(text)
+        if m:
+            return "failed", f"sub-agent reported it {m.group(0).lower()!r} do the task"
+    if blocked_calls:
+        return "partial", ("not everything was done: " + "; ".join(blocked_calls[:5]))
+    return "completed", None
 
 
 # ─── Child working-directory confinement ────────────────────────────────────
@@ -604,6 +648,23 @@ class SubAgentDispatch:
                 pass
         return None
 
+    def _approval_context(self, parent_session_id: str | None,
+                          owner: str) -> tuple[str | None, str | None]:
+        """(approval root, command_approval override) for a child of
+        `parent_session_id`. The root is the user-facing session whose stream
+        carries the child's command-approval asks and whose /respond answers
+        them: the parent itself, or — for a nested child — the parent's own
+        root. The child inherits the parent's per-session policy override."""
+        if not parent_session_id:
+            return None, None
+        try:
+            parent = self._engine.get_session(parent_session_id, owner=owner)
+        except Exception:
+            return parent_session_id, None
+        root = (parent.get("approval_session_id") if parent.get("is_subagent")
+                else parent_session_id)
+        return root, parent.get("command_approval")
+
     def _subtask_working_dir(self, subtask: dict, parent_session_id: str | None, owner: str,
                              parent_working_dir: str | None = None) -> str | None:
         """The directory a delegated child works in — always the parent's
@@ -660,6 +721,8 @@ class SubAgentDispatch:
             ),
         )
 
+        approval_root, approval_policy = self._approval_context(parent_session_id, owner)
+
         # Create child session via engine
         session = self._engine.create_session(
             system_prompt=system_prompt,
@@ -669,6 +732,8 @@ class SubAgentDispatch:
             is_subagent=True,
             delegation_depth=depth + 1,
             browser_port=browser_port,
+            approval_session_id=approval_root,
+            command_approval=approval_policy,
         )
         child_session_id = session["id"]
 
@@ -690,7 +755,10 @@ class SubAgentDispatch:
         # Create async task to process this child
         async def _run_child():
             result_text = ""
+            final_text = ""   # the child's final assistant answer (the `done` event)
+            stopped = False
             errors: list[str] = []
+            blocked_calls: list[str] = []  # tool calls refused/declined by the gate
             tool_calls = 0
             first_token = True
             try:
@@ -709,10 +777,36 @@ class SubAgentDispatch:
                         tool_calls += 1
                         _emit("tool", session_id=child_session_id,
                               tool=event["data"].get("name", "tool"))
+                    elif ev == "ask":
+                        # A command-approval ask: forward it up so the user-facing
+                        # session re-emits it on its stream (engine.chat_session);
+                        # the child is meanwhile waiting on that session's ask queue.
+                        _emit("ask", **{**(event.get("data") or {}),
+                                        "session_id": child_session_id})
+                    elif (ev == "subagent" and isinstance(event.get("data"), dict)
+                          and event["data"].get("phase") == "ask"):
+                        # ...and from this child's own delegated children.
+                        if progress_queue is not None:
+                            try:
+                                progress_queue.put_nowait(event["data"])
+                            except Exception:
+                                pass
+                    elif ev == "tool_result":
+                        data = event.get("data") or {}
+                        if data.get("blocked"):
+                            first = str(data.get("result") or "").strip().splitlines()
+                            blocked_calls.append(
+                                f"{data.get('name', 'tool')} "
+                                f"{'declined' if data.get('declined') else 'refused'}"
+                                + (f" ({first[0][:160]})" if first else ""))
                     elif ev == "error":
                         errors.append(str(event["data"].get("message", "error")))
                     elif ev == "done":
-                        result_text += event["data"].get("full_response", "")
+                        # The engine's done event carries `response` (the old
+                        # code read `full_response`, which never exists).
+                        data = event.get("data") or {}
+                        final_text = str(data.get("response") or data.get("full_response") or "")
+                        stopped = final_text == "(stopped)"
 
                 # Commit this sub-agent's file work as a recoverable checkpoint
                 # the moment it finishes. Confined to the child's own working_dir
@@ -738,7 +832,18 @@ class SubAgentDispatch:
                         "session_id": child_session_id,
                         "working_dir": session.get("working_dir"),
                     }
-                if not result_text.strip() and tool_calls == 0:
+                if stopped:
+                    _emit("failed", session_id=child_session_id, error="stopped")
+                    return {
+                        "name": child_info["name"],
+                        "status": "failed",
+                        "error": "sub-agent was stopped before it finished",
+                        "session_id": child_session_id,
+                        "working_dir": session.get("working_dir"),
+                    }
+                if not final_text.strip():
+                    final_text = result_text
+                if not result_text.strip() and not final_text.strip() and tool_calls == 0:
                     _emit("failed", session_id=child_session_id, error="no output")
                     return {
                         "name": child_info["name"],
@@ -776,26 +881,36 @@ class SubAgentDispatch:
                         "session_id": child_session_id,
                     }
                 else:
-                    summary = parsed.get("result")
-                    if isinstance(summary, dict):
-                        summary = summary.get("message") or summary.get("status") or str(summary)
-                    summary = (str(summary)[:120] if summary else parsed.get("decision", "completed"))
-                    # A child whose own delegation failed reports it in its
-                    # RESULT block (see _synthesize_results / _run_delegation).
-                    res = parsed.get("result")
-                    child_failed = (isinstance(res, dict)
-                                    and str(res.get("status", "")).lower()
-                                    in ("failed", "partial", "error"))
-                    _emit("failed" if child_failed else "done",
-                          session_id=child_session_id, result=summary)
-                    return {
+                    # Prefer the RESULT block of the final answer; else of the
+                    # whole transcript. Without one, the child's final text IS
+                    # the result — never None (that is how an honest
+                    # "BLOCKED" reply used to be recorded as a null success).
+                    res = parse_delegation_markers(final_text).get("result") \
+                        or parsed.get("result")
+                    status, reason = classify_child_outcome(final_text, res, blocked_calls)
+                    result_value = res if isinstance(res, dict) else (
+                        final_text.strip()[:CHILD_RESULT_TEXT_CAP] or None)
+                    summary = res.get("message") or res.get("status") or str(res) \
+                        if isinstance(res, dict) else final_text.strip()
+                    summary = str(summary)[:120] if summary else parsed.get("decision") or status
+                    if status == "completed":
+                        _emit("done", session_id=child_session_id, result=summary)
+                    else:
+                        _emit("failed", session_id=child_session_id,
+                              error=f"{status}: {reason}", result=summary)
+                    out = {
                         "name": child_info["name"],
-                        "status": "failed" if child_failed else "completed",
+                        "status": status,
                         "decision": parsed["decision"],
-                        "result": parsed["result"],
+                        "result": result_value,
                         "session_id": child_session_id,
                         "working_dir": session.get("working_dir"),
                     }
+                    if reason:
+                        out["error"] = reason
+                    if blocked_calls:
+                        out["blocked_calls"] = blocked_calls
+                    return out
             except Exception as e:
                 _emit("failed", session_id=child_session_id, error=str(e))
                 raise

@@ -146,6 +146,20 @@ class CreateSessionRequest(BaseModel):
     backend: str = "deepseek"
     working_dir: str | None = None
     model: str | None = None
+    # Per-session override of $ABUDDI_COMMAND_APPROVAL: "always" (every
+    # run_command needs the user's approval), "destructive" (only risky ones),
+    # "never" (headless automation: nothing asked, risky commands refused).
+    command_approval: str | None = None
+
+    @field_validator("command_approval")
+    @classmethod
+    def validate_command_approval(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        v = v.strip().lower()
+        if v not in ("always", "destructive", "never"):
+            raise ValueError("command_approval must be one of: always, destructive, never")
+        return v
 
     @field_validator("backend")
     @classmethod
@@ -206,6 +220,7 @@ def create_session(body: CreateSessionRequest = CreateSessionRequest(), owner: s
         owner=owner,
         working_dir=body.working_dir,
         model=body.model,
+        command_approval=body.command_approval,
     )
     obslog.event("server", "session_create", session=sess.get("id"), owner=owner,
                  backend=body.backend, working_dir=body.working_dir)
