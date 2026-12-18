@@ -365,11 +365,19 @@ def turns_completed(spec, ctx: EvalContext) -> Outcome:
 
 @expectation("asked_user")
 def asked_user(spec, ctx: EvalContext) -> Outcome:
-    """min (1), max, question (matcher) -- `ask` events in scope."""
+    """min (1, or 0 when only max is given), max, question (matcher), kind
+    ("question" default: excludes engine command-approval asks; "command_approval";
+    "any") -- `ask` events in scope."""
+    kind = spec.get("kind", "question")
     asks = [ev["data"] for _, _, ev in ctx.events() if ev["event"] == "ask"]
+    if kind != "any":
+        def _k(a):
+            return a.get("kind") if isinstance(a, dict) and a.get("kind") else "question"
+        asks = [a for a in asks if _k(a) == kind]
     asks = [a for a in asks if match_value(spec.get("question", {}), a.get("question", "")
                                            if isinstance(a, dict) else a)]
-    lo, hi = spec.get("min", 1), spec.get("max")
+    hi = spec.get("max")
+    lo = spec.get("min", 0 if hi is not None else 1)
     return Outcome(_bounds_ok(len(asks), lo, hi), f"{len(asks)} matching ask(s)", asks[:5] or None)
 
 
